@@ -150,13 +150,22 @@ describe('a website page', () => {
   });
 
   it('counts the About page the same way', async () => {
+    const settings = {
+      url: 'https://daily.example.com',
+      about: { type: 'doc', content: [] },
+    };
     const answer = later<unknown>();
-    fakeApi((call) => (call.method === 'PATCH' ? answer.promise : []));
+    fakeApi((call) => {
+      if (call.path.endsWith('/settings'))
+        return call.method === 'PATCH' ? answer.promise : settings;
+      return [];
+    });
     const page = await openPage(<SiteAboutEditor />);
+    await until(() => page.button('Save About page'));
     await write('about');
     await click(page.button('Save About page'));
     await write('about us');
-    answer.arrive({});
+    answer.arrive(settings);
     await settle();
     expect(page.text()).not.toContain('Saved.');
     expect(page.button('Save About page').disabled).toBe(false);

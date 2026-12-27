@@ -45,6 +45,8 @@ import {
   triggerButtons,
   type SimAction,
 } from '../capture/simulator';
+import { closeSaves } from '../editor/closingSaves';
+import { FreshCopy } from '../editor/FreshCopy';
 import { NOTHING_TO_SAVE, createSaveQueue, type SaveStatus } from '../editor/saveQueue';
 import * as Icon from '../icons';
 import { useSession } from '../session';
@@ -57,31 +59,29 @@ import { Section, formatDateTime, numberFormat, percentFormat } from './common';
 const AUTOSAVE_MS = 1200;
 const RANK: Record<SeatRole, number> = { viewer: 0, author: 1, editor: 2, admin: 3, owner: 4 };
 
+/** Opens a signup form in the builder, always from a copy read for this visit. */
 export function FormBuilderPage({ formId }: { formId: string }) {
-  const form = useQuery(captureFormQuery(formId));
+  return (
+    <FreshCopy
+      id={formId}
+      query={captureFormQuery(formId)}
+      loading="Loading signup form"
+      unavailable="Signup form not available"
+      back={
+        <Link to="/forms" className="btn-ghost">
+          Back to signup forms
+        </Link>
+      }
+    >
+      {(form) => <OpenForm form={form} />}
+    </FreshCopy>
+  );
+}
+
+function OpenForm({ form }: { form: CaptureForm }) {
   // Bumped when the draft is replaced on the server (a restored version), to reload the builder.
   const [generation, setGeneration] = useState(0);
-  if (form.isPending) return <LoadingRows label="Loading signup form" rows={6} />;
-  if (form.error) {
-    return (
-      <ErrorNotice
-        title="Signup form not available"
-        message={form.error.message}
-        action={
-          <Link to="/forms" className="btn-ghost">
-            Back to signup forms
-          </Link>
-        }
-      />
-    );
-  }
-  return (
-    <Builder
-      key={`${formId}-${generation}`}
-      initial={form.data}
-      onReplaced={() => setGeneration((n) => n + 1)}
-    />
-  );
+  return <Builder key={generation} initial={form} onReplaced={() => setGeneration((n) => n + 1)} />;
 }
 
 type SaveState = SaveStatus['state'] | 'invalid';
@@ -175,9 +175,9 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
     saves.open();
     window.addEventListener('beforeunload', beforeUnload);
     return () => {
-      saves.close(() => window.removeEventListener('beforeunload', beforeUnload));
+      closeSaves(id, saves, () => window.removeEventListener('beforeunload', beforeUnload));
     };
-  }, [saves]);
+  }, [id, saves]);
 
   const [tab, setTab] = useState<Tab>('build');
   const [publishing, setPublishing] = useState(false);

@@ -68,7 +68,7 @@ import {
 import { useCurrentChannel } from '../channel';
 import { CopilotPanel } from '../editor/CopilotPanel';
 import { CodeTools, useCodeEmbeds } from '../editor/codeEmbeds';
-import { closeSaves, savesClosed } from '../editor/closingSaves';
+import { closeSaves } from '../editor/closingSaves';
 import { coverCompareLine, coverPayload, inboxFirstLine } from '../editor/coverImage';
 import { diffLines, documentLines } from '../editor/diff';
 import {
@@ -78,6 +78,7 @@ import {
   type SaveStatus,
 } from '../editor/saveQueue';
 import { BlockControls } from '../editor/BlockControls';
+import { FreshCopy } from '../editor/FreshCopy';
 import { GATE_NODE, MERGE_TAGS, dispatchExtensions } from '../editor/extensions';
 import {
   SnippetEditorContext,
@@ -129,81 +130,43 @@ interface EditorPageProps {
   flowId?: string;
 }
 
-/**
- * Opens a post in the editor, always from a copy read for this visit. One kept from an earlier
- * visit can be older than what was saved since, here or elsewhere, and the first autosave would
- * write it back.
- */
-export function EditorPage(props: EditorPageProps) {
-  // The route keeps this component when only the post changes; each post opens on its own.
-  return <WaitForSaves key={props.dispatchId} {...props} />;
+const LOADING = 'Loading the post';
+
+/** Opens a post in the editor, always from a copy read for this visit. */
+export function EditorPage({ dispatchId, flowId }: EditorPageProps) {
+  return (
+    <FreshCopy
+      id={dispatchId}
+      query={dispatchQuery(dispatchId)}
+      loading={LOADING}
+      unavailable="This post isn’t available"
+      back={
+        <Link to="/dispatches" className="btn-ghost">
+          Back to posts
+        </Link>
+      }
+    >
+      {(dispatch) => <OpenPost dispatch={dispatch} flowId={flowId} />}
+    </FreshCopy>
+  );
 }
 
-/** An editor of this post that has just closed may still be saving: read the post after that. */
-function WaitForSaves(props: EditorPageProps) {
-  const { dispatchId } = props;
-  const client = useQueryClient();
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    let left = false;
-    void savesClosed(dispatchId)
-      // A read that began before that save would bring the text from before it.
-      .then(() => client.cancelQueries({ queryKey: sendKeys.dispatch(dispatchId), exact: true }))
-      .then(() => {
-        if (!left) setReady(true);
-      });
-    return () => {
-      left = true;
-    };
-  }, [client, dispatchId]);
-  if (!ready) return <LoadingRows label="Loading the post" rows={6} />;
-  return <OpenPost {...props} />;
-}
-
-function OpenPost({ dispatchId, flowId }: EditorPageProps) {
-  const dispatch = useQuery({ ...dispatchQuery(dispatchId), refetchOnMount: 'always' });
+function OpenPost({ dispatch, flowId }: { dispatch: Dispatch; flowId: string | undefined }) {
   // They say whether this person may write (see DispatchEditor).
   const channels = useCurrentChannel();
   // Bumped when the document is replaced on the server (a restored revision).
   const [generation, setGeneration] = useState(0);
-  // Decided once: a later refetch, or one that fails, never takes the open editor away.
-  const [opened, setOpened] = useState(false);
-  if (!opened && dispatch.isSuccess && dispatch.isFetchedAfterMount) setOpened(true);
-  if (!opened && dispatch.isError) {
-    return (
-      <ErrorNotice
-        title="This post isn’t available"
-        message={dispatch.error.message}
-        action={
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="ghost"
-              loading={dispatch.isFetching}
-              onClick={() => void dispatch.refetch()}
-            >
-              Try again
-            </Button>
-            <Link to="/dispatches" className="btn-ghost">
-              Back to posts
-            </Link>
-          </div>
-        }
-      />
-    );
-  }
-  if (!opened || !dispatch.data || channels.isPending) {
-    return <LoadingRows label="Loading the post" rows={6} />;
-  }
+  if (channels.isPending) return <LoadingRows label={LOADING} rows={6} />;
   // Re-mount only when the post changes identity or leaves the editable states, never on
   // our own saves, so the cursor stays put.
-  const editable = EDITABLE.has(dispatch.data.status);
+  const editable = EDITABLE.has(dispatch.status);
   // A Flow email says so itself, so opening it from anywhere (not only its Flow) is safe.
-  const ownerFlowId = dispatch.data.kind === 'flow' ? (dispatch.data.flowId ?? flowId) : undefined;
+  const ownerFlowId = dispatch.kind === 'flow' ? (dispatch.flowId ?? flowId) : undefined;
   return (
-    <CurrentPost.Provider value={dispatchId}>
+    <CurrentPost.Provider value={dispatch.id}>
       <DispatchEditor
-        key={`${dispatchId}-${editable}-${generation}`}
-        initial={dispatch.data}
+        key={`${dispatch.id}-${editable}-${generation}`}
+        initial={dispatch}
         onReplaced={() => setGeneration((n) => n + 1)}
         {...(ownerFlowId ? { flowId: ownerFlowId } : {})}
       />

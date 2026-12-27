@@ -6,6 +6,7 @@ import {
   type DispatchDocument,
   type LandingTemplateId,
   type SitePage,
+  type SiteSettings,
 } from '@swarm/domain';
 import {
   Button,
@@ -28,12 +29,14 @@ import { useChannelFlag } from '../api/queries';
 import {
   sitePageQuery,
   sitePagesQuery,
+  siteSettingsQuery,
   useCreatePage,
   useDeletePage,
   useUpdatePage,
   useUpdateSiteSettings,
 } from '../api/site';
 import { dispatchExtensions } from '../editor/extensions';
+import { FreshCopy } from '../editor/FreshCopy';
 import { useUnsavedGuard } from '../shell/unsaved';
 import { ReadOnlyNote } from '../site/controls';
 import { formatDateTime } from './common';
@@ -408,8 +411,25 @@ function BackToPages() {
 
 // ---- About ---------------------------------------------------------------------------------
 
+/** Opens the About page, always from a copy read for this visit: the website's settings hold it. */
 export function SiteAboutEditor() {
-  const { channel, settings, canEdit } = useSiteStudio();
+  const { channel } = useSiteStudio();
+  return (
+    <FreshCopy
+      id={channel.id}
+      query={siteSettingsQuery(channel.id)}
+      loading="Loading the page"
+      rows={5}
+      unavailable="Page not available"
+      back={<BackToPages />}
+    >
+      {(settings) => <AboutForm settings={settings} />}
+    </FreshCopy>
+  );
+}
+
+function AboutForm({ settings }: { settings: SiteSettings }) {
+  const { channel, canEdit } = useSiteStudio();
   const update = useUpdateSiteSettings(channel.id);
   const { dirty, edited, saving } = useUnsavedEdits();
   const editor = useContentEditor({
@@ -461,20 +481,21 @@ export function SiteAboutEditor() {
 
 // ---- One page ------------------------------------------------------------------------------
 
+/** Opens a page in its editor, always from a copy read for this visit. */
 export function SitePageEditor({ pageId }: { pageId: string }) {
   const { channel } = useSiteStudio();
-  const page = useQuery(sitePageQuery(channel.id, pageId));
-  if (page.isPending) return <LoadingRows label="Loading the page" rows={5} />;
-  if (page.error) {
-    return (
-      <ErrorNotice
-        title="Page not available"
-        message={page.error.message}
-        action={<BackToPages />}
-      />
-    );
-  }
-  return <PageForm key={page.data.id} page={page.data} />;
+  return (
+    <FreshCopy
+      id={pageId}
+      query={sitePageQuery(channel.id, pageId)}
+      loading="Loading the page"
+      rows={5}
+      unavailable="Page not available"
+      back={<BackToPages />}
+    >
+      {(page) => <PageForm page={page} />}
+    </FreshCopy>
+  );
 }
 
 function PageForm({ page }: { page: SitePage }) {

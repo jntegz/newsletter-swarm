@@ -2,6 +2,7 @@
 // invalid draft that is never sent, and nothing lost on the way out.
 import '../testing/dom';
 import type { CaptureForm } from '@swarm/domain';
+import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig } from '../capture/config';
 import { captureFormQuery } from '../api/capture';
@@ -37,9 +38,13 @@ const form = (patch: Partial<CaptureForm> = {}) =>
 const patches = (calls: Call[]) => calls.filter((call) => call.method === 'PATCH');
 const names = (calls: Call[]) => patches(calls).map((call) => (call.body as CaptureForm).name);
 
-async function openBuilder(answerPatch: (call: Call) => unknown) {
+async function openBuilder(
+  answerPatch: (call: Call) => unknown,
+  answerRead: () => unknown = () => form(),
+) {
   const calls = fakeApi((call) => {
     if (call.method === 'PATCH') return answerPatch(call);
+    if (call.method === 'GET' && call.path.endsWith(`/capture-forms/${ID}`)) return answerRead();
     if (call.path.endsWith('/versions'))
       return [
         { version: 1, publishedAt: '2026-12-01', config: defaultConfig(), publishedBy: null },
@@ -50,15 +55,18 @@ async function openBuilder(answerPatch: (call: Call) => unknown) {
     return undefined;
   });
   const client = testClient();
-  client.setQueryData(captureFormQuery(ID).queryKey, form());
+  // Still in memory from an earlier visit.
+  client.setQueryData(captureFormQuery(ID).queryKey, form({ name: 'An older name' }));
   client.setQueryData(keys.channel(CH), CHANNEL);
-  const page = await openPage(<FormBuilderPage formId={ID} />, { client });
-  const name = () => page.container.querySelector('#form-name')!;
-  return { page, calls, name };
+  const visit = () => openPage(<FormBuilderPage formId={ID} />, { client });
+  const page = await visit();
+  await pass(0);
+  const nameIn = (where: typeof page) => where.container.querySelector('#form-name');
+  return { page, calls, visit, nameIn, name: () => nameIn(page)! };
 }
 
 const saved = (call: Call) => form(call.body as Partial<CaptureForm>);
-const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -66,6 +74,41 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe('opening a signup form', () => {
+  it('shows the newer draft, not the copy in memory', async () => {
+    const answer = later<CaptureForm>();
+    const { page, name, nameIn } = await openBuilder(saved, () => answer.promise);
+    expect(nameIn(page)).toBeFalsy();
+    await act(async () => answer.arrive(form({ name: 'Changed on my phone' })));
+    await pass(0);
+    expect(name().value).toBe('Changed on my phone');
+    await page.unmount();
+  });
+
+  it('waits for its own last save when the person comes straight back', async () => {
+    let stored = form();
+    const saving = later<void>();
+    const { page, visit, calls, name, nameIn } = await openBuilder(
+      async (call) => {
+        await saving.promise;
+        return (stored = saved(call));
+      },
+      () => stored,
+    );
+    await type(name(), 'Typed just before leaving');
+    await page.unmount();
+    expect(names(calls)).toEqual(['Typed just before leaving']);
+
+    const back = await visit();
+    await pass(50);
+    expect(nameIn(back)).toBeFalsy();
+    await act(async () => saving.arrive());
+    await pass(0);
+    expect(nameIn(back)?.value).toBe('Typed just before leaving');
+    await back.unmount();
+  });
 });
 
 describe('the form builder’s autosave', () => {

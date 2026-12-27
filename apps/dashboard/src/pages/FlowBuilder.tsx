@@ -29,6 +29,8 @@ import { membersQuery } from '../api/members';
 import { channelQuery } from '../api/queries';
 import { useDebounced } from '../api/circles';
 import { AddPeopleDialog } from '../flows/AddPeopleDialog';
+import { underway } from '../editor/closingSaves';
+import { FreshCopy } from '../editor/FreshCopy';
 import { FlowCanvas } from '../flows/Canvas';
 import {
   PALETTE,
@@ -226,15 +228,30 @@ function FlowScreen({ flow, channel, tab }: { flow: Flow; channel: Channel; tab:
       </nav>
 
       {tab === 'build' && (
-        <BuildTab
-          flow={flow}
-          channel={channel}
-          lookups={lookups}
-          readOnly={readOnly}
-          canAdmin={canAdmin}
-          flushRef={flushRef}
-          issuesRef={issuesRef}
-        />
+        // Also after a look at another tab: closing this one saves what was left.
+        <FreshCopy
+          id={flow.id}
+          query={flowQuery(flow.id)}
+          loading="Loading the automation"
+          unavailable="Automation not available"
+          back={
+            <Link to="/flows" className="btn-ghost">
+              Back to automations
+            </Link>
+          }
+        >
+          {(fresh) => (
+            <BuildTab
+              flow={fresh}
+              channel={channel}
+              lookups={lookups}
+              readOnly={readOnly}
+              canAdmin={canAdmin}
+              flushRef={flushRef}
+              issuesRef={issuesRef}
+            />
+          )}
+        </FreshCopy>
       )}
       {tab === 'stats' && <FlowStatsView flow={flow} lookups={lookups} />}
       {tab === 'runs' && <FlowRunsView flow={flow} canEdit={canEdit} lookups={lookups} />}
@@ -303,7 +320,7 @@ function useAutosave(flow: Flow, graph: WorkingGraph, enabled: boolean) {
     if (next.blocked || next.json === sent.current) return queue.current;
     sent.current = next.json;
     setSaving(true);
-    queue.current = queue.current
+    const saved = queue.current
       .then(() => saveDraftGraph(flow.id, next.graph.draft, next.graph.pending))
       .then((saved) => {
         client.setQueryData(flowKeys.flow(flow.id), saved);
@@ -316,6 +333,7 @@ function useAutosave(flow: Flow, graph: WorkingGraph, enabled: boolean) {
         setError(e);
       })
       .finally(() => setSaving(false));
+    queue.current = underway(flow.id, saved);
     return queue.current;
   }, [client, flow.id]);
 

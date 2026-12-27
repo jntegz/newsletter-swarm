@@ -24,6 +24,7 @@ import type {
 } from '@swarm/domain';
 import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ApiError, api } from './client';
+import { underway } from '../editor/closingSaves';
 import { sendKeys } from './send';
 
 const siteKeys = {
@@ -58,7 +59,7 @@ export function useUpdateSiteSettings(channelId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: UpdateSiteSettings) =>
-      api.patch<SiteSettings>(`${base(channelId)}/settings`, input),
+      underway(channelId, api.patch<SiteSettings>(`${base(channelId)}/settings`, input)),
     onSuccess: (settings) => {
       client.setQueryData(siteKeys.settings(channelId), settings);
       // The AI crawler policy is shared with the Bot Rules.
@@ -162,7 +163,7 @@ export function useUpdatePage(channelId: string, pageId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: UpdateSitePage) =>
-      api.patch<SitePage>(`${base(channelId)}/pages/${pageId}`, input),
+      underway(pageId, api.patch<SitePage>(`${base(channelId)}/pages/${pageId}`, input)),
     onSuccess: (page) => {
       client.setQueryData(siteKeys.page(channelId, pageId), page);
       void client.invalidateQueries({ queryKey: siteKeys.pages(channelId), exact: true });
