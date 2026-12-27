@@ -611,10 +611,14 @@ async function onActivated(ctx: PayPalContext, resource: Record<string, unknown>
   return 'processed' as const;
 }
 
+/** The row in paypal_events that says a subscription was canceled because its buyer was erased. */
+const erasedBuyerMark = (paypalId: string) => `ERASED-${paypalId}`;
+
 /**
  * Someone paid with an address that was erased (Privacy Center), so there is no Member to give
  * the access to and never will be. Left running, PayPal would go on charging them for nothing.
- * When PayPal can't cancel it now, this throws, so the event is delivered and tried again.
+ * When PayPal can't cancel it now, this throws, so the event is delivered and tried again. What
+ * they paid goes back when PayPal reports the payment (refundErasedBuyer), which the mark is for.
  */
 async function cancelForErasedBuyer(ctx: PayPalContext, paypalId: string, reference: string) {
   const subscription = `/v1/billing/subscriptions/${encodeURIComponent(paypalId)}`;
@@ -629,21 +633,67 @@ async function cancelForErasedBuyer(ctx: PayPalContext, paypalId: string, refere
       .catch((): Record<string, unknown> => ({}));
     if (status !== 'CANCELLED' && status !== 'EXPIRED') throw error;
   }
-  // No longer open, so reconcilePayPal stops asking about it.
-  await run(
-    ctx.db,
-    `UPDATE checkout_sessions SET status = 'expired'
-      WHERE reference = ?1 AND channel_id = ?2 AND status = 'open'`,
-    reference,
-    ctx.account.channel_id,
-  );
-  // Ids only: this line goes to the console directly, so nothing redacts it. What was paid is
-  // the publisher's to refund, in PayPal.
+  await ctx.db.batch([
+    ctx.db
+      .prepare(
+        `INSERT INTO paypal_events (event_id, channel_id, type, status, received_at, processed_at)
+         VALUES (?1, ?2, 'BUYER.ERASED', 'processed', ?3, ?3)
+         ON CONFLICT (channel_id, event_id) DO NOTHING`,
+      )
+      .bind(erasedBuyerMark(paypalId), ctx.account.channel_id, ctx.now),
+    // No longer open, so reconcilePayPal stops asking about it.
+    ctx.db
+      .prepare(
+        `UPDATE checkout_sessions SET status = 'expired'
+          WHERE reference = ?1 AND channel_id = ?2 AND status = 'open'`,
+      )
+      .bind(reference, ctx.account.channel_id),
+  ]);
+  // Ids only: this line goes to the console directly, so nothing redacts it.
   console.error('paypal subscription canceled: its buyer was erased', {
     channelId: ctx.account.channel_id,
     subscriptionId: paypalId,
     reference,
   });
+}
+
+/**
+ * Sends back a payment for a subscription cancelForErasedBuyer canceled; false when it isn't one.
+ * The sale is the one PayPal's own signed event names. When the refund fails, this throws, so the
+ * event is delivered and tried again, under the same request id.
+ */
+async function refundErasedBuyer(
+  ctx: PayPalContext,
+  paypalId: string,
+  saleId: string,
+  paid: { currency: string | null; amount: number | null },
+): Promise<boolean> {
+  const channelId = ctx.account.channel_id;
+  const erased = await first(
+    ctx.db,
+    'SELECT 1 AS ok FROM paypal_events WHERE channel_id = ?1 AND event_id = ?2',
+    channelId,
+    erasedBuyerMark(paypalId),
+  );
+  if (!erased) return false;
+  const sale = `/v1/payments/sale/${encodeURIComponent(saleId)}`;
+  try {
+    // No amount: all of it.
+    await ctx.api.request('POST', `${sale}/refund`, {}, `erased-refund-${saleId}`);
+  } catch (error) {
+    // The publisher, or a delivery whose answer got lost, may have refunded it already.
+    const { state } = await ctx.api.request('GET', sale).catch((): Record<string, unknown> => ({}));
+    if (state !== 'refunded') throw error;
+  }
+  await appendAudit(ctx.db, {
+    workspaceId: ctx.account.workspace_id,
+    actorId: null,
+    action: 'paypal.erased_buyer_refunded',
+    targetType: 'channel',
+    targetId: channelId,
+    metadata: { subscriptionId: paypalId, saleId, ...paid },
+  });
+  return true;
 }
 
 /** Billing has stopped. Access lasts for what was paid: the lifecycle job ends it after that. */
@@ -698,11 +748,16 @@ async function onSale(ctx: PayPalContext, resource: Record<string, unknown>) {
   const agreement = text(resource.billing_agreement_id);
   if (!saleId || !agreement) return 'ignored' as const;
   const row = await subscriptionRow(ctx, agreement);
-  // The payment can arrive before the activation. Failing makes PayPal deliver it again.
-  if (!row) throw new PayPalError('The subscription for this payment isn’t here yet.', 409);
   const amount = resource.amount as { total?: unknown; currency?: unknown } | undefined;
   const currency = text(amount?.currency);
   const minor = currency ? toMinor(amount?.total, currency) : null;
+  if (!row) {
+    if (await refundErasedBuyer(ctx, agreement, saleId, { currency, amount: minor })) {
+      return 'processed' as const;
+    }
+    // The payment can arrive before the activation. Failing makes PayPal deliver it again.
+    throw new PayPalError('The subscription for this payment isn’t here yet.', 409);
+  }
   if (currency && minor !== null && minor > 0) {
     await recordPayment(scopeOf(ctx), {
       memberId: row.member_id,

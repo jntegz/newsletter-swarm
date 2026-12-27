@@ -242,6 +242,49 @@ describe('providerFetch', () => {
     ).toEqual({ ok: false, reason: 'refused' });
   });
 
+  it('refunds a PayPal sale only for the api, under a payment event it recorded', async () => {
+    const now = Date.now();
+    await sql(
+      `INSERT INTO paypal_accounts (channel_id, workspace_id, mode, client_id, secret_enc, secret_last4, webhook_id, connected_at, updated_at)
+       VALUES (?1, ?2, 'sandbox', 'client-1', ?3, '0123', 'wh_1', ?4, ?4) ON CONFLICT DO NOTHING`,
+      channelId,
+      workspaceId,
+      await sealAppKey(fieldKeys, workspaceId, 'paypal-secret'),
+      now,
+    );
+    const eventId = `WH-${crypto.randomUUID()}`;
+    await sql(
+      `INSERT INTO paypal_events (event_id, channel_id, type, status, received_at)
+       VALUES (?1, ?2, 'PAYMENT.SALE.COMPLETED', 'received', ?3)`,
+      eventId,
+      channelId,
+      now,
+    );
+    const { calls, fetcher } = recorder();
+    const event = { kind: 'payment-event', provider: 'paypal', channelId, eventId } as const;
+    const ask = (
+      caller: 'api' | 'jobs',
+      principal: Parameters<ReturnType<typeof vault>['providerFetch']>[0],
+      path: string,
+    ) =>
+      vault(caller, { fetch: fetcher }).providerFetch(
+        principal,
+        { kind: 'paypal', channelId },
+        { method: 'POST', url: `https://api-m.sandbox.paypal.com${path}`, body: '{}' },
+      );
+    const refund = '/v1/payments/sale/8AB12345CD678901E/refund';
+    expect((await ask('api', event, refund)).ok).toBe(true);
+    expect(calls.at(-1)?.url).toBe(`https://api-m.sandbox.paypal.com${refund}`);
+    const made = calls.length;
+    const refused = { ok: false, reason: 'refused' };
+    expect(await ask('jobs', { kind: 'cron', task: 'paypal-reconcile' }, refund)).toEqual(refused);
+    expect(await ask('api', { ...event, eventId: 'WH-unknown' }, refund)).toEqual(refused);
+    // Payouts and the newer refund call are nobody's.
+    expect(await ask('api', event, '/v1/payments/payouts')).toEqual(refused);
+    expect(await ask('api', event, '/v2/payments/captures/8AB12345/refund')).toEqual(refused);
+    expect(calls).toHaveLength(made);
+  });
+
   it('adds the DeBounce key to capture’s signup check, and rate-limits anonymous calls', async () => {
     const { calls, fetcher } = recorder();
     const capture = vault('capture', { fetch: fetcher });

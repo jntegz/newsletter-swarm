@@ -150,6 +150,21 @@ const RULES: readonly Rule[] = [
     method: 'POST',
     path: new RegExp(`^/v1/billing/subscriptions/${PAYPAL_ID}/cancel$`),
   }),
+  // The payment of a buyer whose address was erased goes back. Only a webhook event names a sale.
+  rule({
+    callers: ['api'],
+    credential: 'paypal',
+    principals: ['payment-event'],
+    method: 'POST',
+    path: new RegExp(`^/v1/payments/sale/${PAYPAL_ID}/refund$`),
+  }),
+  rule({
+    callers: ['api'],
+    credential: 'paypal',
+    principals: ['payment-event'],
+    method: 'GET',
+    path: new RegExp(`^/v1/payments/sale/${PAYPAL_ID}$`),
+  }),
   rule({
     callers: ['api'],
     credential: 'shorthop',

@@ -50,6 +50,11 @@ const paypal = {
   cancelled: [] as string[],
   /** Set to make PayPal refuse to cancel: an HTTP status. */
   failCancel: 0,
+  /** Refunds asked for: the sale, the request id and what was sent. */
+  refunds: [] as { sale: string; requestId: string | null; body: unknown }[],
+  /** Set to make PayPal refuse a refund: an HTTP status. */
+  failRefund: 0,
+  saleState: 'completed',
   nextBilling: '2030-01-01T00:00:00Z',
 };
 
@@ -88,6 +93,19 @@ const fake: typeof fetch = async (input, init) => {
     if (paypal.failCancel) return Response.json({}, { status: paypal.failCancel });
     paypal.cancelled.push(cancel[1]!);
     return new Response('{}');
+  }
+  const refund = /^POST \/v1\/payments\/sale\/([^/]+)\/refund$/.exec(route);
+  if (refund) {
+    paypal.refunds.push({
+      sale: refund[1]!,
+      requestId: new Headers(init?.headers).get('paypal-request-id'),
+      body: JSON.parse(String(init?.body)),
+    });
+    if (paypal.failRefund) return Response.json({}, { status: paypal.failRefund });
+    return Response.json({ id: `R-${uid()}`, state: 'completed' });
+  }
+  if (route.startsWith('GET /v1/payments/sale/')) {
+    return Response.json({ state: paypal.saleState });
   }
   if (route.startsWith('GET /v1/billing/subscriptions/')) {
     const id = decodeURIComponent(route.slice('GET /v1/billing/subscriptions/'.length));
@@ -217,6 +235,9 @@ beforeEach(() => {
   paypal.verifications = [];
   paypal.cancelled = [];
   paypal.failCancel = 0;
+  paypal.refunds = [];
+  paypal.failRefund = 0;
+  paypal.saleState = 'completed';
 });
 afterEach(() => {
   usePayPalFetchForTests(null);
@@ -720,6 +741,102 @@ describe('a buyer whose address was erased', () => {
     paypal.states.set(paypalId, { status: 'CANCELLED' });
     expect((await deliver(world.channel.id, body)).status).toBe(200);
     expect(await claim(world.channel.id, body.id)).toEqual({ status: 'processed' });
+  });
+
+  const sale = (paypalId: string) =>
+    event('PAYMENT.SALE.COMPLETED', {
+      id: `SALE${uid().slice(0, 13).toUpperCase()}`,
+      billing_agreement_id: paypalId,
+      amount: { total: '5.00', currency: 'USD' },
+    });
+  const refundsInLog = async (workspaceId: string) =>
+    (
+      await env.DB.prepare(
+        `SELECT target_id, metadata_json FROM audit_events
+          WHERE workspace_id = ?1 AND action = 'paypal.erased_buyer_refunded'`,
+      )
+        .bind(workspaceId)
+        .all<{ target_id: string; metadata_json: string }>()
+    ).results;
+
+  it('gets the payment back, once, also when it was reported before the subscription', async () => {
+    const { world, email, paypalId, body } = await erased();
+    const channelId = world.channel.id;
+    const paid = sale(paypalId);
+    // Nobody knows yet that this buyer was erased, so the payment waits for the activation.
+    expect((await deliver(channelId, paid)).status).toBeGreaterThanOrEqual(400);
+    expect(paypal.refunds).toEqual([]);
+    expect((await deliver(channelId, body)).status).toBe(200);
+    for (const outcome of ['processed', 'duplicate']) {
+      const again = await data<{ outcome: string }>(await deliver(channelId, paid));
+      expect(again.outcome).toBe(outcome);
+    }
+    // All of it: no amount.
+    const saleId = paid.resource.id as string;
+    expect(paypal.refunds).toEqual([
+      { sale: saleId, requestId: `erased-refund-${saleId}`, body: {} },
+    ]);
+    const logged = await refundsInLog(world.owner.workspaceId);
+    expect(logged.map((row) => row.target_id)).toEqual([channelId]);
+    expect(JSON.parse(logged[0]!.metadata_json)).toEqual({
+      subscriptionId: paypalId,
+      saleId,
+      currency: 'USD',
+      amount: 500,
+    });
+    expect(JSON.stringify(logged)).not.toContain(email);
+    // PayPal then reports the refund itself, which has no payment here to go with.
+    const back = event('PAYMENT.SALE.REFUNDED', {
+      id: `R-${uid()}`,
+      sale_id: saleId,
+      amount: { total: '-5.00', currency: 'USD' },
+    });
+    expect((await data<{ outcome: string }>(await deliver(channelId, back))).outcome).toBe(
+      'ignored',
+    );
+  });
+
+  it('is refunded on another try when PayPal can’t now, and not twice when someone already has', async () => {
+    const { world, paypalId, body } = await erased();
+    await deliver(world.channel.id, body);
+    const paid = sale(paypalId);
+    paypal.failRefund = 503;
+    expect((await deliver(world.channel.id, paid)).status).toBeGreaterThanOrEqual(400);
+    expect(await claim(world.channel.id, paid.id)).toEqual({ status: 'failed' });
+    expect(await refundsInLog(world.owner.workspaceId)).toEqual([]);
+    paypal.failRefund = 400;
+    paypal.saleState = 'refunded';
+    expect((await deliver(world.channel.id, paid)).status).toBe(200);
+    expect(await claim(world.channel.id, paid.id)).toEqual({ status: 'processed' });
+    expect(await refundsInLog(world.owner.workspaceId)).toHaveLength(1);
+  });
+
+  it('is the only one refunded: not an early payment, nor one in another publication', async () => {
+    const { world, paypalId, body } = await erased();
+    await deliver(world.channel.id, body);
+    const early = sale(`I-${uid()}`);
+    expect((await deliver(world.channel.id, early)).status).toBeGreaterThanOrEqual(400);
+    const other = await connected();
+    expect((await deliver(other.channel.id, sale(paypalId))).status).toBeGreaterThanOrEqual(400);
+    // A subscriber who was signed in, whose PayPal address is one that was erased.
+    const { reference } = await checkoutRow(world);
+    const memberId = `mb_${uid()}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO members (id, channel_id, email, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', 0, 0)`,
+      ).bind(memberId, world.channel.id, `${uid()}@example.com`),
+      env.DB.prepare('UPDATE checkout_sessions SET member_id = ?1 WHERE reference = ?2').bind(
+        memberId,
+        reference,
+      ),
+    ]);
+    const theirs = `I-${uid()}`;
+    const address = body.resource.subscriber.email_address;
+    await deliver(world.channel.id, activated(theirs, reference, world.planId, address));
+    expect((await deliver(world.channel.id, sale(theirs))).status).toBe(200);
+    expect(await subscription(theirs)).toMatchObject({ member_id: memberId, status: 'active' });
+    expect(paypal.refunds).toEqual([]);
   });
 
   it('is the only one canceled: a buyer PayPal gave no address for is left for another try', async () => {

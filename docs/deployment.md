@@ -293,7 +293,7 @@ An instance owner turns on **PayPal memberships** in Settings → Instance (flag
 - **Plans:** a PayPal plan is made the first time a reader chooses PayPal for a price. Changing a price later makes a new price row and a new plan; existing PayPal subscribers stay on their old price.
 - **Receipts:** a payment sends the same **Payment receipt** as Stripe, once per sale, if the publication's owner has saved that message.
 - **Canceling:** PayPal stops billing at once, so access runs to the end of the paid period and the daily job ends it. A full refund, or partial refunds that add up to the whole payment, or a reversal ends access immediately. A failed payment gives seven days' grace.
-- **Refunds:** issue them in PayPal. Swarm hears about them by webhook.
+- **Refunds:** issue them in PayPal. Swarm hears about them by webhook. The one refund it makes itself is for a buyer whose address was erased and who can't be given access: their subscription is canceled and the payment sent back. It uses PayPal's older call for sales, which PayPal marks as deprecated, because subscription payments are reported as sales. PayPal may keep its fee.
 - **Disconnecting** deletes the webhook and forgets the secret. Existing subscriptions keep charging in PayPal until they're canceled there, and Swarm no longer hears about them.
 
 ## Payments (Stripe Connect)
