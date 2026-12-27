@@ -262,26 +262,31 @@ describe('providerFetch', () => {
     );
     const { calls, fetcher } = recorder();
     const event = { kind: 'payment-event', provider: 'paypal', channelId, eventId } as const;
-    const ask = (
-      caller: 'api' | 'jobs',
-      principal: Parameters<ReturnType<typeof vault>['providerFetch']>[0],
-      path: string,
-    ) =>
-      vault(caller, { fetch: fetcher }).providerFetch(
-        principal,
-        { kind: 'paypal', channelId },
-        { method: 'POST', url: `https://api-m.sandbox.paypal.com${path}`, body: '{}' },
-      );
+    const paypal = { kind: 'paypal', channelId } as const;
+    const post = (path: string) =>
+      ({
+        method: 'POST',
+        url: `https://api-m.sandbox.paypal.com${path}`,
+        body: '{}',
+      }) as const;
+    const ask = (path: string, id = eventId) =>
+      vault('api', { fetch: fetcher }).providerFetch({ ...event, eventId: id }, paypal, post(path));
     const refund = '/v1/payments/sale/8AB12345CD678901E/refund';
-    expect((await ask('api', event, refund)).ok).toBe(true);
+    expect((await ask(refund)).ok).toBe(true);
     expect(calls.at(-1)?.url).toBe(`https://api-m.sandbox.paypal.com${refund}`);
     const made = calls.length;
     const refused = { ok: false, reason: 'refused' };
-    expect(await ask('jobs', { kind: 'cron', task: 'paypal-reconcile' }, refund)).toEqual(refused);
-    expect(await ask('api', { ...event, eventId: 'WH-unknown' }, refund)).toEqual(refused);
+    expect(
+      await vault('jobs', { fetch: fetcher }).providerFetch(
+        { kind: 'cron', task: 'paypal-reconcile' },
+        paypal,
+        post(refund),
+      ),
+    ).toEqual(refused);
+    expect(await ask(refund, 'WH-unknown')).toEqual(refused);
     // Payouts and the newer refund call are nobody's.
-    expect(await ask('api', event, '/v1/payments/payouts')).toEqual(refused);
-    expect(await ask('api', event, '/v2/payments/captures/8AB12345/refund')).toEqual(refused);
+    expect(await ask('/v1/payments/payouts')).toEqual(refused);
+    expect(await ask('/v2/payments/captures/8AB12345/refund')).toEqual(refused);
     expect(calls).toHaveLength(made);
   });
 
