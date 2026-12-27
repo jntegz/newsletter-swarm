@@ -8,7 +8,7 @@ import { MEMBER_STATUSES, canTransition, type MemberStatus } from '@swarm/domain
 import { classifyBounce } from './bounce-classifier';
 import { deliveredStatement, recordBounce } from './bounces';
 import { mayBeUnrecorded } from './codes';
-import { first, newIdFor, run } from './db';
+import { all, first, newIdFor, run } from './db';
 import { complaintUnsubscribedStatement, memberUnsubscribedStatement } from './platform-events';
 import { checkRampHealth } from './ramp';
 import { rosterChangeStatements, rosterUnsubscribePlan } from './rosters';
@@ -478,6 +478,18 @@ export async function suppress(
   ]);
 }
 
+/** Every Channel of the workspace that has `email` as a Member: suppress() changed them all. */
+async function channelsWith(db: D1Database, workspaceId: string, email: string) {
+  const rows = await all<{ channel_id: string }>(
+    db,
+    `SELECT channel_id FROM members
+      WHERE email = ?1 AND channel_id IN (SELECT id FROM channels WHERE workspace_id = ?2)`,
+    email.toLowerCase(),
+    workspaceId,
+  );
+  return rows.map((row) => row.channel_id);
+}
+
 export interface FeedbackResult {
   handled: boolean;
   kind?:
@@ -486,8 +498,8 @@ export interface FeedbackResult {
   stopped?: boolean;
   held?: boolean;
   rampPaused?: string | null;
-  /** Set when the event changed a Member, so Circles need a look. */
-  memberChangedIn?: string;
+  /** Channels in which the event changed a Member, so their Circles need a look. */
+  membersChangedIn?: string[];
   /**
    * The event names an email sent moments ago that isn't recorded yet. Nothing was applied, and
    * the caller must have the sender try again: answering "done" would lose it for good.
@@ -588,7 +600,9 @@ export async function applySesEvent(
       kind: RESULT_KIND[kind],
       rampPaused,
       ...(kind === 'ignored' ? {} : { stopped, held }),
-      ...(stopped ? { memberChangedIn: delivery.channel_id } : {}),
+      ...(stopped
+        ? { membersChangedIn: await channelsWith(db, delivery.workspace_id, email) }
+        : {}),
     };
   }
 
@@ -623,7 +637,7 @@ export async function applySesEvent(
       handled: true,
       kind: 'complaint',
       rampPaused,
-      memberChangedIn: delivery.channel_id,
+      membersChangedIn: await channelsWith(db, delivery.workspace_id, delivery.email),
     };
   }
 
@@ -734,11 +748,15 @@ async function applyDirectSendEvent(
     if (classified.kind === 'hard' || classified.kind === 'blocked') {
       await status('bounced', `'sent', 'delivered'`);
     }
+    const stopped = outcome?.stopped != null;
     return {
       handled: true,
       kind: RESULT_KIND[classified.kind],
-      stopped: outcome?.stopped != null,
+      stopped,
       held: outcome?.held ?? false,
+      ...(stopped && email
+        ? { membersChangedIn: await channelsWith(db, send.workspace_id, email) }
+        : {}),
     };
   }
   if (type === 'Complaint') {
@@ -748,7 +766,11 @@ async function applyDirectSendEvent(
       await suppress(db, send.workspace_id, email, 'complaint', feedback, 'complained', now);
     }
     await status('complained', `'sent', 'delivered', 'bounced'`);
-    return { handled: true, kind: 'complaint' };
+    return {
+      handled: true,
+      kind: 'complaint',
+      ...(email ? { membersChangedIn: await channelsWith(db, send.workspace_id, email) } : {}),
+    };
   }
   return { handled: true, kind: 'ignored' };
 }

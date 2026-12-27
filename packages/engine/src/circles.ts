@@ -41,6 +41,7 @@ import {
   type CircleRule,
   type DispatchAudience,
   type FieldType,
+  type MemberEventType,
 } from '@swarm/domain';
 import { all, first } from './db';
 import { ENGAGEMENT_FRESH_MS, engagementEnabled } from './engagement';
@@ -174,7 +175,8 @@ for (const key of CIRCLE_SOURCE_KEYS) {
  * updated_at then moves too) or their tags change, and a tag change always queues a refresh. The
  * jobs cron evaluates a rule made only of these when a Member of the Channel changed since, and
  * once a day; every other rule, a field missing here included, hourly. Left out on purpose:
- * profile fields (an Ask's answer writes one without queuing a refresh), email_check,
+ * profile fields (an Ask's answer writes one without touching the Member, so a refresh that got
+ * lost wouldn't show), email_check,
  * referral_count, opened_days, clicked_days, the engagement score, level (it ends by itself) and
  * circle (it follows another Circle). A "within N days" comparison is hourly on any field.
  */
@@ -929,6 +931,21 @@ export async function countAudience(
  */
 export const CIRCLE_STUCK_AFTER_MS = 15 * 60 * 1000;
 
+/** A Member's updated_at, or an event's time, is taken a little before the write it goes with. */
+export const CIRCLE_WRITE_SLACK_MS = 10_000;
+
+/** Member events after which a rule can give another answer (see enrollFromEvents). */
+export const CIRCLE_EVENTS: ReadonlySet<MemberEventType> = new Set<MemberEventType>([
+  'member_joined',
+  'confirmed',
+  'tag_added',
+  'tag_removed',
+  'field_changed',
+  'level_purchased',
+  'level_canceled',
+  'referral_succeeded',
+]);
+
 /** Wait before a change is evaluated. Everything that changes meanwhile shares the evaluation. */
 const REFRESH_DELAY_SECONDS = 300;
 /** The same for a Circle a live Flow waits on: joining it should start the Flow right away. */
@@ -940,21 +957,27 @@ const FLOW_REFRESH_DELAY_SECONDS = 30;
  * changes costs one evaluation per Circle. Sends and previews evaluate rules live, so only what
  * reads the stored membership sees the wait: the count and the list in the dashboard, exports and
  * bulk actions, and Flows, which get the short one. Both end well before CIRCLE_STUCK_AFTER_MS.
+ *
+ * `changedAt` is for a change heard of late, through the event log: Circles evaluated since then
+ * have seen it.
  */
 export async function enqueueChannelCircleRefresh(
   db: D1Database,
   queue: JobQueue,
   channelId: string,
-  options: { now?: number } = {},
+  options: { now?: number; changedAt?: number } = {},
 ): Promise<number> {
   const now = options.now ?? Date.now();
+  const { changedAt } = options;
   const rows = await all<{ id: string; generation: number }>(
     db,
     `UPDATE circles SET status = 'pending', updated_at = ?2
       WHERE channel_id = ?1 AND deleted_at IS NULL AND status <> 'pending'
+        AND (?3 IS NULL OR ifnull(evaluated_at, 0) <= ?3)
       RETURNING id, generation`,
     channelId,
     now,
+    changedAt === undefined ? null : changedAt + CIRCLE_WRITE_SLACK_MS,
   );
   if (!rows.length) return 0;
   const soon = await circlesFlowsUse(db, channelId);

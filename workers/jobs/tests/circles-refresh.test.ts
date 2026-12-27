@@ -6,13 +6,17 @@ import {
   CIRCLE_STUCK_AFTER_MS,
   compileCircle,
   enqueueChannelCircleRefresh,
+  enrollFromEvents,
+  recordMemberEvents,
   type JobMessage,
+  type MemberEventInput,
 } from '@swarm/engine';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { costOf } from '../../../scripts/lib/d1-meter';
 import { refreshCircle, refreshDueCircles } from '../src/handlers/circles';
+import { maintainMembers } from '../src/handlers/maintenance';
 import { prng, randomRule, seedWorld } from './circle-reference';
-import { publishFlow, publishVersion } from './flows-helpers';
+import { harness, publishFlow, publishVersion } from './flows-helpers';
 import { addMember, jobsEnv, one, seedChannel } from './helpers';
 
 const ACTIVE: CircleRule = { field: 'status', cmp: 'eq', value: 'active' };
@@ -267,6 +271,114 @@ describe('a segment refresh', () => {
     await refreshCircle(jobs, circleId, 1, 3_000);
     expect((await state(circleId))!.member_count).toBe(2);
     expect(await events(circleId, 'circle_exited')).toHaveLength(MANY + 1);
+  });
+});
+
+describe('changes heard of through the event log', () => {
+  const AT = Date.UTC(2034, 0, 1);
+  // One message drains 200 events, and the tests above leave more than that.
+  beforeEach(() => env.DB.prepare('UPDATE member_events SET processed_at = 1').run());
+  const refreshes = (messages: { message: JobMessage }[]) =>
+    messages.flatMap(({ message }) =>
+      message.type === 'circle_refresh' ? [message.circleId] : [],
+    );
+
+  type HeardEvent = MemberEventInput extends infer E
+    ? E extends MemberEventInput
+      ? Pick<E, 'type' | 'payload'>
+      : never
+    : never;
+
+  /** A Channel with a Circle last evaluated at `evaluatedAt`, and one event of a Member. */
+  async function heard(event: HeardEvent, evaluatedAt = AT - 60 * 60_000) {
+    const seed = await seedChannel();
+    const circleId = await addCircle(seed);
+    await env.DB.prepare("UPDATE circles SET status = 'ready', evaluated_at = ?2 WHERE id = ?1")
+      .bind(circleId, evaluatedAt)
+      .run();
+    const memberId = await addMember(seed.channelId, `heard-${crypto.randomUUID()}@example.org`);
+    await recordMemberEvents(env.DB, [{ ...event, memberId } as MemberEventInput], AT);
+    const h = harness(AT + 60_000);
+    await enrollFromEvents(h.env, h.clock.now);
+    return { circleId, queued: refreshes(h.jobs.items) };
+  }
+
+  it('queues the segments, with no live automation needed', async () => {
+    // A poll's answer that fills a profile field, and a gift claimed on the website.
+    const field = { fieldId: 'fd_x', key: 'city' };
+    for (const event of [
+      { type: 'field_changed', payload: field },
+      { type: 'member_joined', payload: { source: 'gift', status: 'active' } },
+      { type: 'level_purchased', payload: { levelId: 'lv_x' } },
+    ] as HeardEvent[]) {
+      const { circleId, queued } = await heard(event);
+      expect(queued, event.type).toEqual([circleId]);
+      expect(await state(circleId)).toMatchObject({ status: 'pending' });
+    }
+  });
+
+  it('does nothing for a click, or for a segment evaluated since', async () => {
+    const click = { type: 'link_clicked', payload: { url: 'https://example.com' } } as never;
+    expect((await heard(click)).queued).toEqual([]);
+    const joined = {
+      type: 'member_joined',
+      payload: { source: 'form', status: 'active' },
+    } as const;
+    expect((await heard(joined, AT + 30_000)).queued).toEqual([]);
+    // The event's time is taken before its write: right after it, an evaluation may have missed it.
+    expect((await heard(joined, AT + 5_000)).queued).toHaveLength(1);
+  });
+
+  it('asks once however many events a Channel has, and also when a page fails', async () => {
+    const seed = await seedChannel();
+    const circleId = await addCircle(seed);
+    await env.DB.prepare("UPDATE circles SET status = 'ready', evaluated_at = 1 WHERE id = ?1")
+      .bind(circleId)
+      .run();
+    const memberId = await addMember(seed.channelId, `many-${crypto.randomUUID()}@example.org`);
+    const joined = {
+      type: 'member_joined',
+      memberId,
+      payload: { source: 'form', status: 'active' },
+    } as const;
+    await recordMemberEvents(
+      env.DB,
+      Array.from({ length: 60 }, () => joined),
+      AT,
+    );
+    const h = harness(AT + 60_000);
+    let updates = 0;
+    let stamps = 0;
+    const db = {
+      prepare: (sql: string) => {
+        if (/UPDATE circles SET status = 'pending'/.test(sql)) updates++;
+        // The second page's events can't be stamped.
+        if (/UPDATE member_events SET processed_at/.test(sql) && ++stamps === 2)
+          throw new Error('boom');
+        return env.DB.prepare(sql);
+      },
+      batch: (statements: D1PreparedStatement[]) => env.DB.batch(statements),
+    } as unknown as D1Database;
+    await expect(enrollFromEvents({ ...h.env, DB: db }, h.clock.now)).rejects.toThrow('boom');
+    expect(updates).toBe(1);
+    expect(refreshes(h.jobs.items)).toEqual([circleId]);
+  });
+
+  it('follows a pause that ended', async () => {
+    const seed = await seedChannel();
+    const circleId = await addCircle(seed);
+    const memberId = await addMember(seed.channelId, `paused-${crypto.randomUUID()}@example.org`);
+    const { env: jobs, queue } = jobsEnv();
+    await refreshCircle(jobs, circleId, 1, AT);
+    await env.DB.prepare("UPDATE members SET status = 'paused', paused_until = ?2 WHERE id = ?1")
+      .bind(memberId, AT)
+      .run();
+    await maintainMembers(jobs, AT + 1);
+    expect(queue.items.filter((m) => m.type === 'circle_refresh')).toContainEqual({
+      type: 'circle_refresh',
+      circleId,
+      generation: 1,
+    });
   });
 });
 

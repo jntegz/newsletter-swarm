@@ -383,7 +383,7 @@ describe('Circles follow feedback', () => {
     const s = await seedDelivery();
     const mail = { messageId: s.messageId };
     expect(
-      (await applySesEvent(env.DB, { eventType: 'Delivery', mail, delivery: {} })).memberChangedIn,
+      (await applySesEvent(env.DB, { eventType: 'Delivery', mail, delivery: {} })).membersChangedIn,
     ).toBeUndefined();
     expect(
       (
@@ -392,7 +392,7 @@ describe('Circles follow feedback', () => {
           mail,
           bounce: { bounceType: 'Transient', bouncedRecipients: [{ emailAddress: s.email }] },
         })
-      ).memberChangedIn,
+      ).membersChangedIn,
     ).toBeUndefined();
     expect(
       (
@@ -401,8 +401,8 @@ describe('Circles follow feedback', () => {
           mail,
           bounce: { bounceType: 'Permanent', bouncedRecipients: [{ emailAddress: s.email }] },
         })
-      ).memberChangedIn,
-    ).toBe(s.channel);
+      ).membersChangedIn,
+    ).toEqual([s.channel]);
     const other = await seedDelivery();
     expect(
       (
@@ -410,7 +410,29 @@ describe('Circles follow feedback', () => {
           eventType: 'Complaint',
           mail: { messageId: other.messageId },
         })
-      ).memberChangedIn,
-    ).toBe(other.channel);
+      ).membersChangedIn,
+    ).toEqual([other.channel]);
+  });
+
+  it('reports every publication of the workspace that has the address, and no other', async () => {
+    const s = await seedDelivery();
+    const stranger = await seedDelivery();
+    const second = newId('channel');
+    const member = (channelId: string) =>
+      env.DB.prepare(
+        `INSERT INTO members (id, channel_id, email, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 0)`,
+      ).bind(newId('member'), channelId, s.email);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO channels (id, workspace_id, slug, name, created_at, updated_at) VALUES (?1, ?2, ?3, 'Second', 0, 0)`,
+      ).bind(second, s.workspace, `ch-${crypto.randomUUID().slice(0, 8)}`),
+      member(second),
+      member(stranger.channel),
+    ]);
+    const { membersChangedIn } = await applySesEvent(env.DB, {
+      eventType: 'Complaint',
+      mail: { messageId: s.messageId },
+    });
+    expect(new Set(membersChangedIn)).toEqual(new Set([s.channel, second]));
   });
 });

@@ -16,7 +16,7 @@ it('keeps an idle run of each cron within its D1 budget', async () => {
   const now = new Date().setUTCHours(15, 10, 0, 0);
   for (const [cron, budget] of [
     [MINUTE_CRON, { trips: 34, rowsRead: 51, rowsWritten: 1 }],
-    ['*/5 * * * *', { trips: 31, rowsRead: 64, rowsWritten: 0 }],
+    ['*/5 * * * *', { trips: 31, rowsRead: 65, rowsWritten: 0 }],
     [DAILY_CRON, { trips: 29, rowsRead: 52, rowsWritten: 0 }],
   ] as const) {
     // The first run writes cursors and heartbeats; the second is what every later one costs.

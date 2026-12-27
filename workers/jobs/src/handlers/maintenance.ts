@@ -93,8 +93,14 @@ async function deletePrefix(bucket: R2Bucket, prefix: string): Promise<void> {
 
 export async function maintainMembers(env: JobsEnv, now: number): Promise<void> {
   // Pauses that have ended: paused → active is a system transition. Bounded per run.
+  const resumedIn = new Set<string>();
   for (let i = 0; i < 20; i++) {
-    if ((await resumePausedMembers(env.DB, now)) === 0) break;
+    const channels = await resumePausedMembers(env.DB, now);
+    if (!channels.length) break;
+    for (const channelId of channels) resumedIn.add(channelId);
+  }
+  for (const channelId of resumedIn) {
+    await enqueueChannelCircleRefresh(env.DB, jobQueue(env.JOBS_QUEUE), channelId, { now });
   }
 
   // Finished exports past their expiry: delete the parts; the job row stays for the audit trail.

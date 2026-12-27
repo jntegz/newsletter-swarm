@@ -211,16 +211,15 @@ async function applyEvent(
   ctx: { waitUntil(promise: Promise<unknown>): void },
   options: { corroborate?: boolean } = {},
 ) {
-  const { memberChangedIn, early, ...result } = await applySesEvent(
-    env.DB,
-    event,
-    Date.now(),
-    options,
-  );
+  const {
+    membersChangedIn = [],
+    early,
+    ...result
+  } = await applySesEvent(env.DB, event, Date.now(), options);
   if (early) throw notRecordedYet();
   if (result.rampPaused) log.warn('reputation ramp paused', { reason: result.rampPaused });
-  if (memberChangedIn) {
-    ctx.waitUntil(queueChannelChanged(env.PUBLIC_QUEUE, memberChangedIn));
+  for (const channelId of membersChangedIn) {
+    ctx.waitUntil(queueChannelChanged(env.PUBLIC_QUEUE, channelId));
   }
   return result;
 }

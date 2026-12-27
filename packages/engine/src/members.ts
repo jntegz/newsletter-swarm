@@ -4,7 +4,7 @@
  * hand-off to the Reputation Ramp.
  */
 import type { FieldType, FieldValue } from '@swarm/domain';
-import { all, newIdFor, run } from './db';
+import { all, newIdFor } from './db';
 import {
   fieldChangedEventStatement,
   tagAddedEventStatement,
@@ -293,15 +293,23 @@ export async function startWarmImport(
   return rows.map((r) => r.id);
 }
 
-/** Moves paused Members whose pause has ended back to active (a system transition). */
-export async function resumePausedMembers(db: D1Database, now: number, limit = 1000) {
-  const result = await run(
+/**
+ * Moves paused Members whose pause has ended back to active (a system transition). Returns the
+ * Channel of each, so their Circles can be refreshed; none when nobody was left.
+ */
+export async function resumePausedMembers(
+  db: D1Database,
+  now: number,
+  limit = 1000,
+): Promise<string[]> {
+  const rows = await all<{ channel_id: string }>(
     db,
     `UPDATE members SET status = 'active', paused_until = NULL, updated_at = ?1
       WHERE id IN (SELECT id FROM members WHERE status = 'paused' AND paused_until IS NOT NULL
-                     AND paused_until <= ?1 LIMIT ?2)`,
+                     AND paused_until <= ?1 LIMIT ?2)
+      RETURNING channel_id`,
     now,
     limit,
   );
-  return result.meta.changes ?? 0;
+  return rows.map((row) => row.channel_id);
 }

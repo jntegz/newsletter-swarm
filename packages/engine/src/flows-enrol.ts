@@ -13,6 +13,7 @@ import {
   type FlowTriggerType,
   type MemberEventPayloads,
 } from '@swarm/domain';
+import { CIRCLE_EVENTS, enqueueChannelCircleRefresh } from './circles';
 import { all, first, run as exec } from './db';
 import {
   markMemberEventsProcessed,
@@ -25,6 +26,7 @@ import { linkAddresses } from './flows-decide';
 import { loadVersionGraph, memberMatchesRule, resolveWait, startFlowRun } from './flows-engine';
 import { pruneFlowEmailLedger } from './flows-holds';
 import { parseJson } from './flows-util';
+import { jobQueue } from './jobs';
 
 /** Events read, handled and stamped together. */
 export const FLOW_EVENTS_BATCH = 50;
@@ -36,6 +38,8 @@ const EVENT_PAGES = 4;
  * instead of failing and coming back first forever.
  */
 const EVENT_QUERY_BUDGET = 500;
+/** What enqueueChannelCircleRefresh asks per Channel, kept free for the end of the message. */
+const REFRESH_QUERIES = 3;
 /** Members marked unengaged per (Channel, days) per daily run; the rest follow the next day. */
 export const UNENGAGED_BATCH = 1000;
 
@@ -517,7 +521,26 @@ async function enrolFromEvent(
  * message is queued.
  */
 export async function enrollFromEvents(env: FlowsEnv, now: number): Promise<number> {
+  const changed: ChangedChannels = new Map();
+  try {
+    return await drainEvents(env, now, changed);
+  } finally {
+    // Also when a page failed: what it had stamped by then doesn't come back.
+    for (const [channelId, changedAt] of changed) {
+      await enqueueChannelCircleRefresh(env.DB, jobQueue(env.JOBS_QUEUE), channelId, {
+        now,
+        changedAt,
+      });
+    }
+  }
+}
+
+/** Channels with an event a Circle's rule can depend on, and the time of the latest one. */
+type ChangedChannels = Map<string, number>;
+
+async function drainEvents(env: FlowsEnv, now: number, changed: ChangedChannels): Promise<number> {
   const queries = countQueries(env.DB);
+  const spent = () => queries.used() + changed.size * REFRESH_QUERIES;
   const db = queries.db;
   const counted: FlowsEnv = { ...env, DB: db };
   const caches: EnrolCaches = { byTrigger: new Map(), filters: new Map(), addresses: new Map() };
@@ -535,8 +558,14 @@ export async function enrollFromEvents(env: FlowsEnv, now: number): Promise<numb
         if (mayWake(event)) await wakeWaits(counted, event, waiting, caches, now);
         started += await enrolFromEvent(counted, event, caches, decisions, now);
         handled.push(event.seq);
+        if (CIRCLE_EVENTS.has(event.type)) {
+          changed.set(
+            event.channel_id,
+            Math.max(changed.get(event.channel_id) ?? 0, event.created_at),
+          );
+        }
         // The decisions are written below, one query each.
-        if (queries.used() + decisions.size >= EVENT_QUERY_BUDGET) break;
+        if (spent() + decisions.size >= EVENT_QUERY_BUDGET) break;
       }
     } catch (error) {
       failure = { error };
@@ -545,7 +574,7 @@ export async function enrollFromEvents(env: FlowsEnv, now: number): Promise<numb
     await markMemberEventsProcessed(db, handled, now);
     if (failure) throw failure.error;
     if (handled.length === events.length && events.length < FLOW_EVENTS_BATCH) return started;
-    if (queries.used() >= EVENT_QUERY_BUDGET) break;
+    if (spent() >= EVENT_QUERY_BUDGET) break;
   }
   await env.JOBS_QUEUE.send({ type: 'flow_events' });
   return started;

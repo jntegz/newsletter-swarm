@@ -11,6 +11,7 @@ import { all, first, run } from '@swarm/db';
 import {
   CIRCLE_STEADY_FIELDS,
   CIRCLE_STUCK_AFTER_MS,
+  CIRCLE_WRITE_SLACK_MS,
   CircleRuleError,
   compileCircle,
   type CompiledCircle,
@@ -21,8 +22,6 @@ import type { JobsEnv } from '../env';
 const CIRCLE_REFRESH_EVERY_MS = 60 * 60 * 1000;
 /** At the latest after this long, also when nothing they read has changed. */
 const STEADY_REFRESH_EVERY_MS = 24 * 60 * 60 * 1000;
-/** A Member's updated_at is taken a little before the write that evaluations then see. */
-const WRITE_SLACK_MS = 10_000;
 /** Each lost refresh in a row doubles the wait before the next, up to 32 times (8 hours). */
 const STUCK_BACKOFF_MAX_DOUBLINGS = 5;
 const DUE_PER_RUN = 50;
@@ -315,7 +314,7 @@ export async function refreshDueCircles(env: JobsEnv, now: number): Promise<numb
     STUCK_BACKOFF_MAX_DOUBLINGS,
     STEADY_REFRESH_EVERY_MS,
     JSON.stringify(CIRCLE_STEADY_FIELDS),
-    WRITE_SLACK_MS,
+    CIRCLE_WRITE_SLACK_MS,
   );
   for (const circle of due) {
     await env.JOBS_QUEUE.send({
