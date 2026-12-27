@@ -37,8 +37,16 @@ export function NewPostMenu({ channel }: { channel: Channel }) {
     void navigate({ to: '/dispatches/$dispatchId', params: { dispatchId: id } });
   };
 
-  const blank = () =>
-    create.mutate({}, { onSuccess: (d) => open(d.id), onError: (e) => setProblem(e.message) });
+  // Awaited, as the copy below is: mutate's own callbacks are dropped once this page has made way
+  // for the next one, and the new post would never open.
+  const blank = async () => {
+    setProblem(null);
+    try {
+      open((await create.mutateAsync({})).id);
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : 'The post wasn’t created.');
+    }
+  };
 
   const duplicate = async () => {
     if (!last) return;
@@ -82,7 +90,7 @@ export function NewPostMenu({ channel }: { channel: Channel }) {
           type="button"
           className="line-menu-item items-start"
           disabled={busy}
-          onClick={blank}
+          onClick={() => void blank()}
         >
           <Icon.Doc className="mt-0.5 shrink-0 text-sub" />
           <span>

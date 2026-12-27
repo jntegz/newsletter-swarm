@@ -377,21 +377,19 @@ function CurrentStation({
 function WriteFirstPost({ channel, small }: { channel: Channel; small?: boolean }) {
   const create = useCreateDispatch(channel.id);
   const navigate = useNavigate();
+  const start = () =>
+    // Awaited, not mutate's own callback: that is dropped once Home has made way for another page.
+    create.mutateAsync({}).then(
+      (post) => navigate({ to: '/dispatches/$dispatchId', params: { dispatchId: post.id } }),
+      () => undefined, // Said below the button.
+    );
   return (
     <>
       <button
         type="button"
         className={`${small ? 'btn-ghost mt-3' : 'btn-primary'} btn-sm`}
         aria-busy={create.isPending || undefined}
-        onClick={() =>
-          create.mutate(
-            {},
-            {
-              onSuccess: (d) =>
-                void navigate({ to: '/dispatches/$dispatchId', params: { dispatchId: d.id } }),
-            },
-          )
-        }
+        onClick={() => void start()}
       >
         {create.isPending ? 'Creating…' : 'Write your first post'}
       </button>
