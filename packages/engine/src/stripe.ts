@@ -274,6 +274,16 @@ export class StripeError extends Error {
   }
 }
 
+/**
+ * Every call to Stripe gives up after this long, reading the answer included, so a hung one can't
+ * hold a request or a cron run. Stripe says most calls answer within a few seconds.
+ */
+export const STRIPE_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Status 504, like a gateway: nobody knows whether the call went through. */
+const noAnswer = () =>
+  new StripeError('Stripe did not answer in time. Try again.', 504, 'timeout', null);
+
 export type StripeParams = Record<string, unknown>;
 
 export interface StripeRequestOptions {
@@ -340,14 +350,13 @@ export class HttpStripe implements StripeApi {
     if (options.account) headers['stripe-account'] = options.account;
     if (options.idempotencyKey) headers['idempotency-key'] = options.idempotencyKey;
     if (method === 'POST') headers['content-type'] = 'application/x-www-form-urlencoded';
-    const res = await this.fetcher(url, {
+    const { res, body } = await this.send<{
+      error?: { message?: string; type?: string; code?: string };
+    }>(url, {
       method,
       headers,
       ...(method === 'POST' ? { body: form } : {}),
     });
-    const body = (await res.json().catch(() => ({}))) as {
-      error?: { message?: string; type?: string; code?: string };
-    };
     if (!res.ok) {
       throw new StripeError(
         body.error?.message ?? `Stripe answered ${res.status}`,
@@ -357,6 +366,28 @@ export class HttpStripe implements StripeApi {
       );
     }
     return body as T;
+  }
+
+  /**
+   * One call within the time limit, with its answer as JSON ({} when it isn't). An answer cut off
+   * by the limit is no answer: read as {}, it would pass for a success.
+   */
+  private async send<T>(url: string, init: RequestInit): Promise<{ res: Response; body: T }> {
+    const signal = AbortSignal.timeout(STRIPE_REQUEST_TIMEOUT_MS);
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.fetcher(url, { ...init, signal });
+      text = await res.text();
+    } catch (error) {
+      if (signal.aborted || (error as Error | null)?.name === 'TimeoutError') throw noAnswer();
+      throw error;
+    }
+    try {
+      return { res, body: JSON.parse(text) as T };
+    } catch {
+      return { res, body: {} as T };
+    }
   }
 
   connectUrl(clientId: string, state: string, redirectUri: string): string {
@@ -370,7 +401,11 @@ export class HttpStripe implements StripeApi {
   }
 
   async connectExchange(code: string): Promise<{ accountId: string; livemode: boolean }> {
-    const res = await this.fetcher(`${CONNECT}/oauth/token`, {
+    const { res, body } = await this.send<{
+      stripe_user_id?: string;
+      livemode?: boolean;
+      error_description?: string;
+    }>(`${CONNECT}/oauth/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: encodeStripeForm({
@@ -379,11 +414,6 @@ export class HttpStripe implements StripeApi {
         client_secret: this.secretKey,
       }),
     });
-    const body = (await res.json().catch(() => ({}))) as {
-      stripe_user_id?: string;
-      livemode?: boolean;
-      error_description?: string;
-    };
     if (!res.ok || !body.stripe_user_id?.startsWith('acct_')) {
       throw new StripeError(body.error_description ?? 'Connect failed', res.status, null, null);
     }
@@ -391,7 +421,7 @@ export class HttpStripe implements StripeApi {
   }
 
   async connectRevoke(clientId: string, accountId: string): Promise<void> {
-    const res = await this.fetcher(`${CONNECT}/oauth/deauthorize`, {
+    const { res } = await this.send(`${CONNECT}/oauth/deauthorize`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${this.secretKey}`,

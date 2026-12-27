@@ -1,9 +1,10 @@
 // Goods through the dashboard API: the flag, publishing rules, ownership, refunds and media.
 import { env } from 'cloudflare:test';
 import type { Good, GoodOrder } from '@swarm/domain';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { StripeError } from '@swarm/engine';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { call, createChannel, signIn, type Session } from './helpers';
-import { connectAccount, data, enableFlag, errorCode } from './money-helpers';
+import { connectAccount, data, enableFlag, errorCode, freshStripe } from './money-helpers';
 
 let owner: Session;
 let channelId: string;
@@ -137,5 +138,29 @@ describe('goods', () => {
     const done = await data<GoodOrder>(await call('POST', refund, { cookie: owner.cookie }));
     expect(done.status).toBe('refunded');
     expect((await call('POST', refund, { cookie: owner.cookie })).status).toBe(409);
+  });
+
+  it('never calls a refund refused when Stripe didn’t answer, and asks again with the same key', async () => {
+    const stripe = freshStripe();
+    const good = await data<Good>(await create({ name: 'Slow', slug: 'slow' }), 201);
+    const id = `go_${hex()}`;
+    await env.DB.prepare(
+      `INSERT INTO good_orders (id, channel_id, good_id, email, amount, currency, status, payment_intent_id, created_at)
+       VALUES (?1, ?2, ?3, 'buyer@example.com', 900, 'usd', 'paid', 'pi_slow', 0)`,
+    )
+      .bind(id, channelId, good.id)
+      .run();
+    const refund = `/api/v1/channels/${channelId}/good-orders/${id}/refund`;
+    const ask = vi
+      .spyOn(stripe, 'request')
+      .mockRejectedValueOnce(
+        new StripeError('Stripe did not answer in time.', 504, 'timeout', null),
+      );
+    const slow = await call('POST', refund, { cookie: owner.cookie });
+    expect(await errorCode(slow)).toBe('unavailable');
+    const done = await data<GoodOrder>(await call('POST', refund, { cookie: owner.cookie }));
+    expect(done.status).toBe('refunded');
+    const keys = ask.mock.calls.map(([, , , options]) => options?.idempotencyKey);
+    expect(keys).toEqual([`refund-${id}`, `refund-${id}`]);
   });
 });

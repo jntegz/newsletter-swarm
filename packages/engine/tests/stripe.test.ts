@@ -186,6 +186,45 @@ describe('HttpStripe', () => {
       new HttpStripe('sk_test_1', fetcher).request('GET', '/v1/prices/x'),
     ).rejects.toThrow('No such price');
   });
+
+  it('gives every call a time limit, and says that Stripe did not answer', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const hung = (async (_url: string, init: RequestInit) => {
+      signals.push(init.signal);
+      throw new DOMException('The operation timed out.', 'TimeoutError');
+    }) as unknown as typeof fetch;
+    const stripe = new HttpStripe('sk_test_1', hung);
+    const unanswered = { name: 'StripeError', status: 504, type: 'timeout' };
+    await expect(stripe.request('POST', '/v1/refunds')).rejects.toMatchObject(unanswered);
+    await expect(stripe.connectExchange('ac_1')).rejects.toMatchObject(unanswered);
+    await expect(stripe.connectRevoke('ca_1', 'acct_1')).rejects.toMatchObject(unanswered);
+    expect(signals).toHaveLength(3);
+    expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+  });
+
+  it('never takes an answer that was cut off for a success', async () => {
+    const cutOff = (async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new DOMException('The operation timed out.', 'TimeoutError'));
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    await expect(
+      new HttpStripe('sk_test_1', cutOff).request('POST', '/v1/refunds'),
+    ).rejects.toMatchObject({ status: 504 });
+  });
+
+  it('leaves other failures as they are', async () => {
+    const offline = (async () => {
+      throw new TypeError('Network connection lost.');
+    }) as unknown as typeof fetch;
+    await expect(
+      new HttpStripe('sk_test_1', offline).request('GET', '/v1/prices/x'),
+    ).rejects.toThrow(TypeError);
+  });
 });
 
 describe('DevStripe', () => {

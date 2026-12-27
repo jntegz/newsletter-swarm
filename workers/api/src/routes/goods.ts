@@ -9,12 +9,11 @@ import {
   idPattern,
   page,
 } from '@swarm/domain';
-import { StripeError, bumpCacheVersion, endGoodOrder, stripeFor } from '@swarm/engine';
+import { StripeError, bumpCacheVersion, endGoodOrder } from '@swarm/engine';
 import { first } from '@swarm/db';
 import { ApiError } from '@swarm/runtime';
 import { requireChannel } from '../lib/access';
 import { createRouter, env, type AppContext } from '../lib/context';
-import { credentialFetch } from '../lib/vault';
 import {
   createGood,
   getGood,
@@ -24,6 +23,7 @@ import {
   requireGoods,
   updateGood,
 } from '../lib/goods';
+import { stripe } from '../lib/levels';
 import { errors, idParam, jsonBody, ok } from '../lib/openapi';
 import { audit } from '../lib/site';
 
@@ -189,15 +189,11 @@ goods.openapi(
       'SELECT stripe_account_id FROM stripe_accounts WHERE channel_id = ?1',
       channelId,
     );
-    const stripe = stripeFor({
-      ...e,
-      ownKeyFetch: (id) => credentialFetch(c, { kind: 'stripe', channelId: id }),
-    });
-    if (!stripe || !account) {
+    if (!account) {
       throw new ApiError('conflict', 'This publication has no Stripe account connected.');
     }
     try {
-      await stripe.request(
+      await stripe(c).request(
         'POST',
         '/v1/refunds',
         { payment_intent: paymentIntentId },
@@ -205,6 +201,10 @@ goods.openapi(
       );
     } catch (error) {
       if (error instanceof StripeError) {
+        // The idempotency key above makes a second try safe, whatever became of this one.
+        if (error.status >= 500) {
+          throw new ApiError('unavailable', 'Stripe is not answering. Try again in a moment.');
+        }
         throw new ApiError('conflict', `Stripe refused the refund: ${error.message}`);
       }
       throw error;
