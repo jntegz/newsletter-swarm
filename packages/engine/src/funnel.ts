@@ -33,6 +33,12 @@ const UTM_SOURCE_MAX = 60;
 /** Opens newer than this are left for the next pass, so a write in flight is not skipped. */
 export const FUNNEL_OPEN_LAG_MS = 2 * 60 * 1000;
 const OPEN_WINDOW_MS = 60 * 60 * 1000;
+/**
+ * Combinations of source, medium and campaign one Channel's visits get by name in a day. The tags
+ * are whatever a visitor's link says, so without an end anybody could fill the table.
+ */
+export const MAX_VISIT_KEYS = 500;
+const OTHER = 'other';
 const EVENT_BATCH = 200;
 const STATEMENT_CHUNK = 400;
 
@@ -170,19 +176,45 @@ function incrementStatement(
     .bind(...binds, ...(guard ? [guard.memberId] : []));
 }
 
-/** The site edge's visit: one per visitor per day (see the file comment). */
+/**
+ * The site edge's visit: one per visitor per day (see the file comment). A medium or campaign the
+ * day hasn't seen yet counts as "other" once it has MAX_VISIT_KEYS combinations; the caller has
+ * already capped the source. Tags the day has already cost a few rows to know, none cost nothing.
+ */
 export function funnelVisitStatement(
   db: D1Database,
   input: { channelId: string; url: URL; referrer: string | undefined; now: number },
 ): D1PreparedStatement {
-  return incrementStatement(
-    db,
-    'visits',
-    input.channelId,
-    analyticsDay(input.now),
-    visitFunnelKey(input.url, input.referrer),
-    null,
-  );
+  const day = analyticsDay(input.now);
+  const key = visitFunnelKey(input.url, input.referrer);
+  if (!key.utmMedium && !key.utmCampaign) {
+    return incrementStatement(db, 'visits', input.channelId, day, key, null);
+  }
+  return db
+    .prepare(
+      `WITH named AS MATERIALIZED (SELECT CASE
+              WHEN EXISTS (SELECT 1 FROM funnel_daily
+                            WHERE channel_id = ?1 AND day = ?2 AND source = ?3 AND utm_source = ?4
+                              AND utm_medium = ?5 AND utm_campaign = ?6
+                              AND form_id = '' AND champion_id = '') THEN true
+              ELSE (SELECT count(*) FROM (SELECT 1 FROM funnel_daily
+                            WHERE channel_id = ?1 AND day = ?2 AND form_id = '' AND champion_id = ''
+                            LIMIT ?7)) < ?7 END AS yes)
+       INSERT INTO funnel_daily (${KEY_COLUMNS}, visits)
+       SELECT ?1, ?2, ?3, ?4, iif(yes OR ?5 = '', ?5, ?8), iif(yes OR ?6 = '', ?6, ?8), '', '', 1
+         FROM named WHERE true
+       ON CONFLICT (${KEY_COLUMNS}) DO UPDATE SET visits = visits + 1`,
+    )
+    .bind(
+      input.channelId,
+      day,
+      key.source,
+      key.utmSource,
+      key.utmMedium,
+      key.utmCampaign,
+      MAX_VISIT_KEYS,
+      OTHER,
+    );
 }
 
 async function readCursor(db: D1Database, name: 'member_events' | 'opens'): Promise<number | null> {

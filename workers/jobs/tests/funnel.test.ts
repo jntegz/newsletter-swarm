@@ -4,6 +4,7 @@ import { env } from 'cloudflare:test';
 import { newId } from '@swarm/domain';
 import {
   FUNNEL_OPEN_LAG_MS,
+  MAX_VISIT_KEYS,
   analyticsDay,
   funnelVisitStatement,
   memberFunnelKey,
@@ -383,6 +384,60 @@ describe('funnel rollup', () => {
       ['bing.com', '', '', '', 1],
       ['mastodon', 'mastodon', 'social', 'fallsale', 2],
     ]);
+  });
+
+  it('counts new media and campaigns as "other" once a day has 500 combinations', async () => {
+    const { channelId } = await seedChannel();
+    const now = Date.now();
+    const visit = (query: string, at = now, channel = channelId) => {
+      const url = new URL(`https://notes.example/p/a?${query}`);
+      return costOf(env.DB, (db) =>
+        funnelVisitStatement(db, { channelId: channel, url, referrer: undefined, now: at }).run(),
+      );
+    };
+    const visits = async (channel = channelId) =>
+      Object.fromEntries(
+        (await cells(channel))
+          .filter((c) => !c.utm_campaign.startsWith('junk-') && c.visits)
+          .map((c) => [`${c.day} ${c.utm_source}/${c.utm_medium}/${c.utm_campaign}`, c.visits]),
+      );
+    await visit('utm_source=news&utm_medium=email&utm_campaign=june');
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+       INSERT INTO funnel_daily (channel_id, day, source, utm_source, utm_campaign, visits)
+       SELECT ?1, ?2, 'junk', 'junk', 'junk-' || i, 1 FROM n`,
+    )
+      .bind(channelId, analyticsDay(now), MAX_VISIT_KEYS - 2)
+      .run();
+    // The last one with a name of its own.
+    await visit('utm_source=news&utm_medium=email&utm_campaign=july');
+    const full = await visit('utm_source=news&utm_medium=email&utm_campaign=made-up-1');
+    await visit('utm_source=news&utm_medium=made-up&utm_campaign=made-up-2');
+    await visit('utm_source=news&utm_campaign=made-up-3');
+    // What the day has already, and visits without tags, are as before.
+    const known = await visit('utm_source=news&utm_medium=email&utm_campaign=june');
+    const plain = await visit('utm_source=news');
+    const day = analyticsDay(now);
+    expect(await visits()).toEqual({
+      [`${day} news/email/june`]: 2,
+      [`${day} news/email/july`]: 1,
+      [`${day} news/other/other`]: 2,
+      [`${day} news//other`]: 1,
+      [`${day} news//`]: 1,
+    });
+    // The day is counted once, and only for tags it hasn't seen.
+    expect(full.rowsRead).toBeLessThanOrEqual(MAX_VISIT_KEYS + 5);
+    expect(known.rowsRead).toBeLessThanOrEqual(5);
+    expect(plain.rowsRead).toBeLessThanOrEqual(1);
+
+    // The next day, and another publication, start again.
+    await visit('utm_source=news&utm_campaign=august', now + 86_400_000);
+    expect(await visits()).toMatchObject({
+      [`${analyticsDay(now + 86_400_000)} news//august`]: 1,
+    });
+    const next = await seedChannel();
+    await visit('utm_source=news&utm_campaign=august', now, next.channelId);
+    expect(await visits(next.channelId)).toEqual({ [`${day} news//august`]: 1 });
   });
 
   it('runs from the minute cron', async () => {
