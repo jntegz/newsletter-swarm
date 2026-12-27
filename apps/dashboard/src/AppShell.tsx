@@ -4,7 +4,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { api } from './api/client';
+import { api, ApiError } from './api/client';
 import { CurrentChannelProvider, useCurrentChannel } from './channel';
 import * as Icon from './icons';
 import { ROLE_LABEL, useSession } from './session';
@@ -16,6 +16,7 @@ import { PageTitleProvider, usePageTitleValue } from './shell/pageTitle';
 import { useDisclosure } from './shell/useDisclosure';
 import { useWritingFocus } from './shell/focusMode';
 import { tabTitle, useTabStatusValue } from './shell/tabStatus';
+import { LeaveGuard, askToLeave } from './shell/unsaved';
 
 export function AppShell({ children }: { children: ReactNode }) {
   return (
@@ -93,6 +94,7 @@ function Frame({ children }: { children: ReactNode }) {
         <CommandMenu open={commandOpen} onClose={() => setCommandOpen(false)} />
         <DocumentTitle />
       </ToastProvider>
+      <LeaveGuard />
     </div>
   );
 }
@@ -280,6 +282,7 @@ function PersonMenu() {
   const navigate = useNavigate();
   const client = useQueryClient();
   const [signingOut, setSigningOut] = useState(false);
+  const [stillSignedIn, setStillSignedIn] = useState<string | null>(null);
   const name = me.operator.name ?? me.operator.email;
   const initials = (me.operator.name ?? me.operator.email)
     .split(/[\s@.]+/)
@@ -289,13 +292,24 @@ function PersonMenu() {
     .join('');
 
   const signOut = async () => {
+    if (!(await askToLeave())) return;
     setSigningOut(true);
+    setStillSignedIn(null);
     try {
       await api.post('/api/v1/auth/logout');
-    } finally {
-      client.clear();
-      await navigate({ to: '/sign-in', search: {} });
+    } catch (error) {
+      // 401: the session had ended already. Anything else leaves it open, and on a shared computer
+      // a sign-in page here would hide that.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        setSigningOut(false);
+        setStillSignedIn((error as Error).message);
+        // The question above closes the menu, and the message is in it.
+        menu.setOpen(true);
+        return;
+      }
     }
+    client.clear();
+    await navigate({ to: '/sign-in', search: {}, ignoreBlocker: true });
   };
 
   return (
@@ -332,10 +346,12 @@ function PersonMenu() {
                     aria-current={w.id === workspace.id ? 'true' : undefined}
                     onClick={() => {
                       menu.close();
-                      if (w.id !== workspace.id) {
+                      if (w.id === workspace.id) return;
+                      void askToLeave().then((leave) => {
+                        if (!leave) return;
                         setWorkspaceId(w.id);
-                        void navigate({ to: '/' });
-                      }
+                        void navigate({ to: '/', ignoreBlocker: true });
+                      });
                     }}
                   >
                     <span className="min-w-0 truncate">{w.name}</span>
@@ -362,6 +378,11 @@ function PersonMenu() {
           <Icon.SignOut className="text-sub" />
           {signingOut ? 'Signing out…' : 'Sign out'}
         </button>
+        {stillSignedIn && (
+          <p role="alert" className="px-2.5 pt-1 pb-1.5 text-[13px] text-danger">
+            You’re still signed in. {stillSignedIn}
+          </p>
+        )}
       </div>
     </div>
   );

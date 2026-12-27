@@ -9,10 +9,6 @@ import { ApiError, onUnauthorized } from './api/client';
 import { keys } from './api/queries';
 import { createAppRouter } from './router';
 import './index.css';
-import { installMockApi } from './dev/mockApi';
-
-// Development only: ?mock=1 answers the API with canned data (see ./dev/mockApi.ts).
-if (import.meta.env.DEV) installMockApi();
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -35,20 +31,34 @@ onUnauthorized((code) => {
   if (PUBLIC.some((path) => pathname.startsWith(path))) return;
   void queryClient.invalidateQueries({ queryKey: keys.me });
   if (code === 'mfa_required') {
-    void router.navigate({ to: '/sign-in/verify', search: { return: href } });
+    // Not held up by unsaved work: every request on the page would be refused and ask again.
+    void router.navigate({
+      to: '/sign-in/verify',
+      search: { return: href },
+      ignoreBlocker: true,
+    });
     return;
   }
   queryClient.removeQueries({ queryKey: keys.me });
-  void router.navigate({ to: '/sign-in', search: { return: href } });
+  void router.navigate({ to: '/sign-in', search: { return: href }, ignoreBlocker: true });
 });
 
 const root = document.getElementById('root');
 if (!root) throw new Error('Missing #root element');
 
-createRoot(root).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>
-  </StrictMode>,
-);
+async function start(at: HTMLElement) {
+  // Development only: ?mock=1 answers the API with canned data. In place before the first request.
+  if (import.meta.env.DEV) (await import('./dev/mockApi')).installMockApi();
+  // The first page's code starts on its way now, not once the session check has come back.
+  const [firstPage] = router.getMatchedRoutes(router.latestLocation.pathname);
+  for (const route of firstPage) void route.options.component?.preload?.();
+  createRoot(at).render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </StrictMode>,
+  );
+}
+
+void start(root);

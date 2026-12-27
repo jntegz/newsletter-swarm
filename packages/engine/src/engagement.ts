@@ -9,7 +9,8 @@
  *   bounced deliveries are left out too, since they never reached the person.
  * - The pass runs from the minute cron in small batches with a cursor per Channel, so a large list
  *   is spread over several minutes, and re-running is harmless.
- * - A row older than ENGAGEMENT_FRESH_MS counts as missing everywhere it is read.
+ * - A row older than ENGAGEMENT_FRESH_MS counts as missing everywhere it is read. One that
+ *   comes out the same is only written again after ENGAGEMENT_CONFIRM_MS, well inside that.
  * - Only for a publication that profiles its readers (profileReaders, which needs open tracking;
  *   tracking-choices.ts), and never for someone who asked not to be tracked. Emails sent without an
  *   open pixel (open tracking off for that send, or the person had asked) don't count.
@@ -30,6 +31,12 @@ export const ENGAGEMENT_WINDOW_DAYS = 90;
 export const ENGAGEMENT_SETTLE_MS = DAY_MS;
 export const ENGAGEMENT_MIN_SENT = 3;
 export const ENGAGEMENT_FRESH_MS = 7 * DAY_MS;
+/**
+ * Most scores are the same as the day before, so one of those waits this long to be written as
+ * still true. With the day between two passes, and a pass that takes hours over a long list, it
+ * stays days away from counting as missing.
+ */
+export const ENGAGEMENT_CONFIRM_MS = 3 * DAY_MS;
 /** A click on one post in four earns all of the click points. */
 const FULL_CLICK_RATE = 0.25;
 const BATCH = 500;
@@ -150,9 +157,14 @@ export async function scoreEngagementBatch(
        ON CONFLICT (member_id) DO UPDATE SET
          score = excluded.score, band = excluded.band, sent_count = excluded.sent_count,
          opened_count = excluded.opened_count, clicked_count = excluded.clicked_count,
-         last_engaged_at = excluded.last_engaged_at, computed_at = excluded.computed_at`,
+         last_engaged_at = excluded.last_engaged_at, computed_at = excluded.computed_at
+       WHERE computed_at < ?4
+          OR score IS NOT excluded.score OR band <> excluded.band
+          OR sent_count <> excluded.sent_count OR opened_count <> excluded.opened_count
+          OR clicked_count <> excluded.clicked_count
+          OR last_engaged_at IS NOT excluded.last_engaged_at`,
     )
-    .bind(JSON.stringify(scored), channelId, now)
+    .bind(JSON.stringify(scored), channelId, now, now - ENGAGEMENT_CONFIRM_MS)
     .run();
   return rows.length < batch ? null : (rows.at(-1)?.id ?? null);
 }

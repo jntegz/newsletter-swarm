@@ -16,8 +16,10 @@
 // /privacy/<channelId> is the publication's public request page, for anyone, subscriber or not (a
 // buyer, a gift purchaser or recipient, a sponsor contact, someone whose subscriber row was
 // deleted). It answers the same whatever is held, and only mails the address a single-use link
-// (/privacy/confirm/<token>); the POST from that link's page files the request. Rate-limited per
-// IP and per address. The Member Center and the website footer link to it.
+// (/privacy/confirm/<token>); the POST from that link's page files the request. It mails
+// whatever address is typed from the publisher's own domain, so it asks for the same check as a
+// sign-up (challenge.ts) and is rate-limited per caller, per address and, for the hour, per
+// publication. The Member Center and the website footer link to it.
 import {
   DSR_CONFIRM_LINK_HOURS,
   DSR_DUE_HOURS,
@@ -43,9 +45,10 @@ import {
 } from '@swarm/engine';
 import type { Hono } from 'hono';
 import { first } from '@swarm/db';
-import { audienceDeps, clientIp, env, later, type AppContext, type AppEnv } from '../context';
+import { audienceDeps, callerKey, env, later, type AppContext, type AppEnv } from '../context';
 import { addressPrivacy, erasurePrivacy, memberPrivacy } from '../vault';
 import { originOf } from '../env';
+import { CHALLENGE_FAILED, challengeForms, challengePassed } from '../challenge';
 import { hashKey, rateLimit } from '../guard';
 import { h, maskEmail, page, safeAccent, slowDown } from '../pages';
 
@@ -265,26 +268,34 @@ const requestMissing = () =>
     { status: 404 },
   );
 
-function requestFormPage(
+/** What the page's check is for (challenge.ts): this publication's requests, and nothing else. */
+const requestScope = (channelId: string) => `data-request-${channelId}`;
+
+async function requestFormPage(
+  c: AppContext,
   channel: { id: string; name: string; accent: string },
   error: string | null = null,
+  status = error ? 400 : 200,
 ) {
+  const forms = await challengeForms(c, requestScope(channel.id), {
+    action: `/privacy/${channel.id}`,
+    fields: `<label>Email address <input type="email" name="email" autocomplete="email" required maxlength="254"></label>
+<fieldset><legend>What would you like?</legend>
+<label class="choice"><input type="radio" name="kind" value="export" required checked> A copy of my data</label>
+<label class="choice"><input type="radio" name="kind" value="erase"> My data to be deleted</label>
+</fieldset>
+<div class="hp" aria-hidden="true"><label>Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>`,
+    button: 'Email me a link to confirm',
+  });
   return page(
     'Your data',
     `<p class="channel">${h(channel.name)}</p><h1>Ask about your data</h1>
 ${error ? `<p class="error" role="alert">${h(error)}</p>` : ''}
 <p>Anyone can ask ${h(channel.name)} for a copy of the data it holds about their email address, or to delete it, whether or not they are a subscriber: for example after buying something, giving or getting a gift, or booking a sponsorship.</p>
 <p>We will email the address a link to confirm that it is yours. Nothing happens until you use it.</p>
-<form method="post">
-<label>Email address <input type="email" name="email" autocomplete="email" required maxlength="254"></label>
-<fieldset><legend>What would you like?</legend>
-<label class="choice"><input type="radio" name="kind" value="export" required checked> A copy of my data</label>
-<label class="choice"><input type="radio" name="kind" value="erase"> My data to be deleted</label>
-</fieldset>
-<div class="hp" aria-hidden="true"><label>Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
-<div class="row"><button type="submit">Email me a link to confirm</button></div></form>
+${forms}
 <p class="muted">Subscribers can also do this from the subscriber settings link in any email.</p>`,
-    { accent: channel.accent, status: error ? 400 : 200 },
+    { accent: channel.accent, status, turnstile: true },
   );
 }
 
@@ -309,7 +320,7 @@ export function privacyRoutes(app: Hono<AppEnv>): void {
   // The public request page: an address and what to do with its data.
   app.get('/privacy/:channelId', async (c) => {
     const channel = await requestChannel(c, c.req.param('channelId'));
-    return channel ? requestFormPage(channel) : requestMissing();
+    return channel ? requestFormPage(c, channel) : requestMissing();
   });
 
   app.post('/privacy/:channelId', async (c) => {
@@ -319,19 +330,23 @@ export function privacyRoutes(app: Hono<AppEnv>): void {
     const body = await c.req.parseBody();
     const parsed = EmailSchema.safeParse(typeof body.email === 'string' ? body.email : '');
     const kind = body.kind === 'erase' ? 'erase' : body.kind === 'export' ? 'export' : null;
-    const wait = await rateLimit(e, [
-      [clientIp(c), 'rightsIp'],
-      ...(parsed.success
-        ? [[await hashKey(parsed.data.toLowerCase()), 'rightsEmail'] as [string, 'rightsEmail']]
-        : []),
-    ]);
+    const wait = await rateLimit(e, [[callerKey(c), 'rightsIp']]);
     if (wait) return slowDown(wait);
-    if (!parsed.success) return requestFormPage(channel, 'Enter a valid email address.');
-    if (!kind) return requestFormPage(channel, 'Choose what you would like.');
+    if (!parsed.success) return requestFormPage(c, channel, 'Enter a valid email address.');
+    if (!kind) return requestFormPage(c, channel, 'Choose what you would like.');
     // A filled honeypot gets the ordinary answer and nothing else.
     if (typeof body.website === 'string' && body.website.trim()) {
       return requestSent(channel, parsed.data);
     }
+    if (!(await challengePassed(c, requestScope(channel.id), body))) {
+      return requestFormPage(c, channel, CHALLENGE_FAILED, 403);
+    }
+    // Neither limit looks at what is held, so a refusal says nothing about it either.
+    const again = await rateLimit(e, [
+      [await hashKey(parsed.data.toLowerCase()), 'rightsEmail'],
+      [channel.id, 'rightsChannel'],
+    ]);
+    if (again) return slowDown(again);
     // After the answer, so how long it takes says nothing about what is held.
     later(
       c,
@@ -369,7 +384,7 @@ export function privacyRoutes(app: Hono<AppEnv>): void {
     const e = env(c);
     const link = await readAddressRequestToken(linksFor(e), c.req.param('token'));
     if (!link || !sameOrigin(c)) return requestLinkExpired();
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const open = await addressRequestOpen(e.DB, link);
     const channel = open ? await requestChannel(c, open.channelId) : null;
@@ -421,7 +436,7 @@ export function privacyRoutes(app: Hono<AppEnv>): void {
     const e = env(c);
     const link = await readEraseConfirmationToken(linksFor(e), c.req.param('token'));
     if (!link || !sameOrigin(c)) return confirmExpired();
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const view = await loadMemberCenter(e.DB, undefined, link.memberId);
     if (!view) return confirmExpired();
@@ -460,7 +475,7 @@ export function privacyRoutes(app: Hono<AppEnv>): void {
     const e = env(c);
     const link = await readExportLinkToken(linksFor(e), c.req.param('token'));
     if (!link || !sameOrigin(c)) return expired();
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const download = await exportDownload(e.DB, link.requestId, Date.now(), link.workspaceId);
     const object = download ? await e.EXPORTS.get(download.key) : null;

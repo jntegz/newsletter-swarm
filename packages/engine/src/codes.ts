@@ -12,7 +12,7 @@
  *   holds it; it must not also be able to report a workspace-wide hard bounce. Nor may the workers
  *   that hold UNSUBSCRIBE_KEYS (track, the api) forge one.
  */
-import { signToken, verifyToken, type Keyring, type LinkMode } from '@swarm/tokens';
+import { hmacKey, signToken, verifyToken, type Keyring, type LinkMode } from '@swarm/tokens';
 
 const TRACK_PURPOSE = 'track';
 /** Links in old issues keep working for a little over a year. */
@@ -51,16 +51,9 @@ export async function readTrackToken(keys: Keyring, token: string): Promise<Trac
 type CodeLabel = 'unsubscribe' | 'bounce';
 
 async function mac(secret: string, label: CodeLabel, deliveryHex: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
   const signature = await crypto.subtle.sign(
     'HMAC',
-    key,
+    await hmacKey(secret),
     new TextEncoder().encode(`${label}:${deliveryHex}`),
   );
   return [...new Uint8Array(signature)]
@@ -87,6 +80,26 @@ async function readCode(keys: Keyring, label: CodeLabel, value: string): Promise
     if (diff === 0) return `dl_${hex}`;
   }
   return null;
+}
+
+/**
+ * How long after its id was made a Delivery may still have no row. The send worker writes it once
+ * the mail service has answered (pipeline.ts recordOutcomes), usually within a second. The margin
+ * is for a batch held to a slow per-second limit, a service that answers late, and a database that
+ * is down for a moment.
+ */
+const UNRECORDED_MS = 15 * 60 * 1000;
+
+/**
+ * Whether a Delivery without a row may be one the send worker hasn't recorded yet: Swarm's own kind
+ * of id (a UUIDv7, which starts with the time) made in the last few minutes. Its bounce, click or
+ * unsubscribe is then early rather than unknown, and must be tried again instead of dropped.
+ */
+export function mayBeUnrecorded(deliveryId: string | undefined, now = Date.now()): boolean {
+  const hex = /^dl_([0-9a-f]{12})7[0-9a-f]{19}$/.exec(deliveryId ?? '')?.[1];
+  if (!hex) return false;
+  const madeAt = Number.parseInt(hex, 16);
+  return madeAt > now - UNRECORDED_MS && madeAt < now + 60_000;
 }
 
 export function unsubscribeCode(keys: Keyring, deliveryId: string): Promise<string> {

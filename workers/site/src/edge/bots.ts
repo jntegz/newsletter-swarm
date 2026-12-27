@@ -6,10 +6,9 @@
 //   category when that says AI.
 // - 'custom': crawlers with a 'block' row in bot_rules are blocked by User-Agent; the rest are
 //   allowed. (A verified-bot category can't be mapped to one crawler, so it isn't used here.)
-import { all } from '@swarm/db';
+//   tenant.ts reads those rows with the Channel.
 import { KNOWN_AI_BOTS, type AiBotKey } from '@swarm/domain';
 import type { SiteChannel } from '../context';
-import type { SiteEnv } from '../env';
 
 type KnownBot = (typeof KNOWN_AI_BOTS)[number];
 
@@ -23,17 +22,12 @@ interface BotPolicy {
   blockAiCategory: boolean;
 }
 
-export async function botPolicy(env: SiteEnv, channel: SiteChannel): Promise<BotPolicy> {
+export function botPolicy(channel: SiteChannel): BotPolicy {
   switch (channel.settings.aiBots) {
     case 'block':
       return { blocked: [...KNOWN_AI_BOTS], blockAiCategory: true };
     case 'custom': {
-      const rows = await all<{ agent: string }>(
-        env.DB,
-        "SELECT agent FROM bot_rules WHERE channel_id = ?1 AND action = 'block'",
-        channel.id,
-      );
-      const keys = new Set(rows.map((row) => row.agent));
+      const keys = new Set(channel.settings.blockedBots);
       return { blocked: KNOWN_AI_BOTS.filter((bot) => keys.has(bot.key)), blockAiCategory: false };
     }
     default:

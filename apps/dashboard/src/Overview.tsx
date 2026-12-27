@@ -14,7 +14,8 @@ import type { HomeModel, RateTrends, SetupStation } from './home/model';
 import { NewPostMenu } from './home/NewPostMenu';
 import { useLiveHome } from './home/useLiveHome';
 import * as Icon from './icons';
-import { PREVIEW_STATES, sampleHome, type PreviewState } from './preview';
+import { sampleHome } from './preview';
+import { PREVIEW_STATES, type PreviewState } from './preview-states';
 import { WarmupCallout } from './send/WarmupCallout';
 import { useSession } from './session';
 

@@ -6,7 +6,6 @@ declare global {
     interface Env {
       ENVIRONMENT: string;
       DB: D1Database;
-      CACHE: KVNamespace;
       DEV_MAILBOX: R2Bucket;
       SEND_QUEUE: Queue<SendMessage>;
       SEND_MONITOR: DurableObjectNamespace;

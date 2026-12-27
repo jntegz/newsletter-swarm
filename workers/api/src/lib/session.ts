@@ -1,6 +1,6 @@
 import { all, first, run } from '@swarm/db';
 import { uaFamily } from '@swarm/engine';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import {
   MFA_GRACE_DAYS,
   NEW_DEVICE_LOOKBACK_DAYS,
@@ -19,7 +19,6 @@ import { newDeviceMail } from './security-mail';
 const SESSION_COOKIE = '__Host-swarm_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFRESH_AFTER_MS = 60 * 60 * 1000;
-const CACHE_TTL_SECONDS = 300;
 export const MFA_GRACE_MS = MFA_GRACE_DAYS * 24 * 60 * 60 * 1000;
 const SSO_SESSION_MAX_MS = SSO_SESSION_MAX_HOURS * 60 * 60 * 1000;
 
@@ -32,8 +31,7 @@ type FirstFactor = 'quickpass' | 'google' | 'sso';
 
 /**
  * What a session row says about its second factor, read together with the operator's factors and
- * policy. Cached with the session; the state is worked out per request, so a grace period that
- * ends while an entry is cached still takes effect.
+ * policy on every request, so a change to any of them applies on the next one.
  */
 export interface SessionFacts {
   mfaPending: number;
@@ -56,15 +54,13 @@ export interface SessionFacts {
   ssoWorkspaceId: string | null;
 }
 
-interface CachedSession extends SessionFacts {
+interface SessionRow extends SessionFacts {
   sessionId: string;
   operatorId: string;
   email: string;
   expiresAt: number;
   lastSeenAt: number;
 }
-
-const cacheKey = (tokenHash: string) => `sess:v2:${tokenHash}`;
 
 /** SQL that reads SessionFacts for `s` (sessions) joined to `o` (operators). */
 const SESSION_FACTS_SQL = `
@@ -185,7 +181,9 @@ export async function createSession(
       operatorId,
     );
   }
-  const facts = await first<Pick<SessionFacts, 'factors' | 'required' | 'requiredSince'>>(
+  const userAgent = c.req.header('user-agent')?.slice(0, 300) ?? null;
+  const network = ipPrefix(clientIp(c));
+  const readFacts = first<Pick<SessionFacts, 'factors' | 'required' | 'requiredSince'>>(
     e.DB,
     `SELECT o.mfa_required_since AS requiredSince,
             (SELECT COUNT(*) FROM passkeys p WHERE p.operator_id = o.id)
@@ -198,15 +196,15 @@ export async function createSession(
        FROM operators o WHERE o.id = ?1`,
     operatorId,
   );
+  const [facts, seenBefore] = await Promise.all([
+    readFacts,
+    knownDevice(e, operatorId, userAgent, network, now),
+  ]);
   if (!facts) throw new Error('operator vanished');
   const requiredSince = await syncRequiredSince(e, operatorId, facts, now);
   const idpMfa = options.idpMfa === true;
   const pending =
     !idpMfa && (facts.factors > 0 || graceEnded({ ...facts, requiredSince } as SessionFacts, now));
-
-  const userAgent = c.req.header('user-agent')?.slice(0, 300) ?? null;
-  const network = ipPrefix(clientIp(c));
-  const seenBefore = await knownDevice(e, operatorId, userAgent, network, now);
 
   const token = randomToken(32);
   const tokenHash = await sha256Hex(token);
@@ -240,7 +238,6 @@ export async function createSession(
       now,
       previousHash,
     );
-    await e.CACHE.delete(cacheKey(previousHash));
   }
   writeCookie(c, token);
 
@@ -294,18 +291,17 @@ async function knownDevice(
   return rows.some((row) => uaFamily(row.user_agent) === family && row.ip_prefix === network);
 }
 
-/**
- * Resolves the session cookie to an operator. Reads the derived facts through a short KV cache,
- * but liveness always from the session row: a cached copy can't outlive a revocation, even one
- * written back by a request that read the row just before it was revoked. Sessions slide: an
- * active session is extended at most once an hour.
- */
 /** The session cookie's value, as sent: what the vault resolves (lib/vault.ts). */
 export function sessionToken(c: AppContext): string | undefined {
   const token = getCookie(c, SESSION_COOKIE);
   return token && token.length <= 100 ? token : undefined;
 }
 
+/**
+ * Resolves the session cookie to an operator, from D1 on every request: a revocation or a change
+ * to the operator's factors applies at once. Sessions slide: an active session is extended at
+ * most once an hour.
+ */
 export async function loadSession(c: AppContext): Promise<AuthContext | null> {
   const token = getCookie(c, SESSION_COOKIE);
   if (!token || token.length > 100) return null;
@@ -313,34 +309,16 @@ export async function loadSession(c: AppContext): Promise<AuthContext | null> {
   const tokenHash = await sha256Hex(token);
   const now = Date.now();
 
-  let session = await e.CACHE.get<CachedSession>(cacheKey(tokenHash), 'json');
-  if (session) {
-    // Revocation is recorded in D1; the cache only saves working out the facts again.
-    const live = await first(
-      e.DB,
-      'SELECT 1 FROM sessions WHERE token_hash = ?1 AND revoked_at IS NULL',
-      tokenHash,
-    );
-    if (!live) {
-      await e.CACHE.delete(cacheKey(tokenHash));
-      return null;
-    }
-  } else {
-    const row = await first<CachedSession>(
-      e.DB,
-      `SELECT s.id AS sessionId, s.operator_id AS operatorId, o.email AS email,
-              s.expires_at AS expiresAt, s.last_seen_at AS lastSeenAt, ${SESSION_FACTS_SQL}
-         FROM sessions s JOIN operators o ON o.id = s.operator_id
-        WHERE s.token_hash = ?1 AND s.revoked_at IS NULL`,
-      tokenHash,
-    );
-    if (!row) return null;
-    row.requiredSince = await syncRequiredSince(e, row.operatorId, row, now);
-    session = row;
-    await e.CACHE.put(cacheKey(tokenHash), JSON.stringify(session), {
-      expirationTtl: CACHE_TTL_SECONDS,
-    });
-  }
+  const session = await first<SessionRow>(
+    e.DB,
+    `SELECT s.id AS sessionId, s.operator_id AS operatorId, o.email AS email,
+            s.expires_at AS expiresAt, s.last_seen_at AS lastSeenAt, ${SESSION_FACTS_SQL}
+       FROM sessions s JOIN operators o ON o.id = s.operator_id
+      WHERE s.token_hash = ?1 AND s.revoked_at IS NULL`,
+    tokenHash,
+  );
+  if (!session) return null;
+  session.requiredSince = await syncRequiredSince(e, session.operatorId, session, now);
   if (session.expiresAt <= now) return null;
   if (session.authMethod === 'sso' && !(await ssoSessionTrusted(c, session, now))) return null;
 
@@ -352,7 +330,6 @@ export async function loadSession(c: AppContext): Promise<AuthContext | null> {
       now + SESSION_TTL_MS,
       session.sessionId,
     );
-    await e.CACHE.delete(cacheKey(tokenHash));
     writeCookie(c, token);
   }
 
@@ -379,11 +356,11 @@ export async function loadSession(c: AppContext): Promise<AuthContext | null> {
  * the session), the platform sso flag is on, and for at most SSO_SESSION_MAX_HOURS from sign-in.
  * Otherwise it reads as signed out, and the operator signs in again.
  */
-async function ssoSessionTrusted(c: AppContext, session: CachedSession, now: number) {
+async function ssoSessionTrusted(c: AppContext, session: SessionRow, now: number) {
   if (!session.ssoWorkspaceId) return false;
   if (now >= session.createdAt + SSO_SESSION_MAX_MS) return false;
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('sso', {});
+  return cachedFlags(e).enabled('sso', {});
 }
 
 /**
@@ -391,18 +368,17 @@ async function ssoSessionTrusted(c: AppContext, session: CachedSession, now: num
  * (the connection is removed, repointed or no longer active). Returns how many ended.
  */
 export async function revokeConnectionSessions(e: ApiEnv, connectionId: string): Promise<number> {
-  const rows = await all<{ token_hash: string }>(
+  const rows = await all<{ id: string }>(
     e.DB,
     `UPDATE sessions SET revoked_at = ?1
-      WHERE sso_connection_id = ?2 AND revoked_at IS NULL RETURNING token_hash`,
+      WHERE sso_connection_id = ?2 AND revoked_at IS NULL RETURNING id`,
     Date.now(),
     connectionId,
   );
-  await Promise.all(rows.map((row) => e.CACHE.delete(cacheKey(row.token_hash))));
   return rows.length;
 }
 
-/** Reads SessionFacts for one session id, uncached (sign-in responses and Settings → Security). */
+/** Reads SessionFacts for one session id (sign-in responses and Settings → Security). */
 export async function sessionFacts(e: ApiEnv, sessionId: string): Promise<SessionFacts | null> {
   return first<SessionFacts>(
     e.DB,
@@ -435,7 +411,6 @@ export async function markSecondFactor(
     auth.sessionId,
     auth.tokenHash,
   );
-  await e.CACHE.delete(cacheKey(auth.tokenHash));
   if (!updated) throw new Error('session vanished during verification');
   writeCookie(c, token);
 }
@@ -449,43 +424,13 @@ export async function holdOtherSessions(
   operatorId: string,
   keepSessionId: string,
 ): Promise<void> {
-  const rows = await all<{ token_hash: string }>(
+  await run(
     e.DB,
     `UPDATE sessions SET mfa_pending = 1
-      WHERE operator_id = ?1 AND id <> ?2 AND revoked_at IS NULL AND mfa_method IS NULL
-     RETURNING token_hash`,
+      WHERE operator_id = ?1 AND id <> ?2 AND revoked_at IS NULL AND mfa_method IS NULL`,
     operatorId,
     keepSessionId,
   );
-  await Promise.all(rows.map((row) => e.CACHE.delete(cacheKey(row.token_hash))));
-}
-
-/**
- * Drops the cached copy of every live session of an operator whose address is on a domain the
- * connection verified, so a change to its enforcement applies on their next request.
- */
-export async function forgetCapturedSessions(e: ApiEnv, connectionId: string): Promise<void> {
-  const rows = await all<{ token_hash: string }>(
-    e.DB,
-    `SELECT s.token_hash FROM sessions s JOIN operators o ON o.id = s.operator_id
-      WHERE s.revoked_at IS NULL AND s.expires_at > ?2
-        AND substr(o.email, instr(o.email, '@') + 1) IN (
-          SELECT domain FROM sso_domains WHERE connection_id = ?1 AND verified_at IS NOT NULL)`,
-    connectionId,
-    Date.now(),
-  );
-  await Promise.all(rows.map((row) => e.CACHE.delete(cacheKey(row.token_hash))));
-}
-
-/** Drops the cached copy of every live session of an operator (after a policy or factor change). */
-export async function forgetCachedSessions(e: ApiEnv, operatorId: string): Promise<void> {
-  const rows = await all<{ token_hash: string }>(
-    e.DB,
-    'SELECT token_hash FROM sessions WHERE operator_id = ?1 AND revoked_at IS NULL AND expires_at > ?2',
-    operatorId,
-    Date.now(),
-  );
-  await Promise.all(rows.map((row) => e.CACHE.delete(cacheKey(row.token_hash))));
 }
 
 export async function revokeSession(
@@ -493,35 +438,31 @@ export async function revokeSession(
   operatorId: string,
   sessionId: string,
 ): Promise<boolean> {
-  const row = await first<{ tokenHash: string }>(
+  const row = await first(
     e.DB,
     `UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND operator_id = ?3 AND revoked_at IS NULL
-     RETURNING token_hash AS tokenHash`,
+     RETURNING id`,
     Date.now(),
     sessionId,
     operatorId,
   );
-  if (!row) return false;
-  await e.CACHE.delete(cacheKey(row.tokenHash));
-  return true;
+  return row !== null;
 }
 
-/** Sign out everywhere: revokes every live session (optionally not this one) and its cache entry. */
+/** Sign out everywhere: revokes every live session (optionally not this one). */
 export async function revokeAllSessions(
   e: ApiEnv,
   operatorId: string,
   exceptSessionId: string | null,
 ): Promise<number> {
-  const rows = await all<{ token_hash: string }>(
+  const rows = await all<{ id: string }>(
     e.DB,
     `UPDATE sessions SET revoked_at = ?1
-      WHERE operator_id = ?2 AND revoked_at IS NULL AND id <> ?3
-     RETURNING token_hash`,
+      WHERE operator_id = ?2 AND revoked_at IS NULL AND id <> ?3 RETURNING id`,
     Date.now(),
     operatorId,
     exceptSessionId ?? '',
   );
-  await Promise.all(rows.map((row) => e.CACHE.delete(cacheKey(row.token_hash))));
   return rows.length;
 }
 
@@ -548,7 +489,6 @@ export async function rotateSessionsForRoleChange(
     current.sessionId,
     current.tokenHash,
   );
-  await e.CACHE.delete(cacheKey(current.tokenHash));
   if (updated) writeCookie(c, token);
   return revokeAllSessions(e, operatorId, current.sessionId);
 }

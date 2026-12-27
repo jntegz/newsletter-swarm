@@ -1,7 +1,7 @@
 // Platform-scope rows: what the person running this Swarm chose, for everyone on it. The installer,
 // the instance routes and `pnpm swarm feature` all write through here. These read and write D1
 // directly, past FlagService's cache, so a screen shows what was saved; the gates catch up when
-// their cached copy expires (at most 60 seconds).
+// their cached copy expires (at most FLAG_CACHE_MS).
 import { FEATURES_OFF_AT_INSTALL, SWITCHABLE_FLAG_KEYS, type FlagKey } from './registry';
 
 export interface PlatformFeature {

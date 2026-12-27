@@ -34,6 +34,7 @@ import {
   useUpdateSiteSettings,
 } from '../api/site';
 import { dispatchExtensions } from '../editor/extensions';
+import { useUnsavedGuard } from '../shell/unsaved';
 import { ReadOnlyNote } from '../site/controls';
 import { formatDateTime } from './common';
 import { SnippetTools, Toolbar } from './Editor';
@@ -352,14 +353,21 @@ function useContentEditor({
   return editor;
 }
 
-/** Warns before leaving with unsaved changes. */
-function useLeaveWarning(dirty: boolean) {
-  useEffect(() => {
-    if (!dirty) return;
-    const beforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener('beforeunload', beforeUnload);
-    return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [dirty]);
+/**
+ * Whether the page has unsaved edits, by counting them. A save stores the edits it was sent with,
+ * so what is typed while it runs is still unsaved when it finishes.
+ */
+function useUnsavedEdits() {
+  const [edits, setEdits] = useState(0);
+  const [stored, setStored] = useState(0);
+  const dirty = edits > stored;
+  useUnsavedGuard(dirty);
+  return {
+    dirty,
+    edited: () => setEdits((n) => n + 1),
+    /** Call as a save starts; the function it gives back, once the save is stored. */
+    saving: () => () => setStored(edits),
+  };
 }
 
 function ContentCard({
@@ -403,30 +411,17 @@ function BackToPages() {
 export function SiteAboutEditor() {
   const { channel, settings, canEdit } = useSiteStudio();
   const update = useUpdateSiteSettings(channel.id);
-  const [dirty, setDirty] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const { dirty, edited, saving } = useUnsavedEdits();
   const editor = useContentEditor({
     content: settings.about,
     editable: canEdit,
     label: 'About page',
-    onChange: () => {
-      setDirty(true);
-      setSaved(false);
-    },
+    onChange: edited,
   });
-  useLeaveWarning(dirty);
 
   const save = () => {
     if (!editor) return;
-    update.mutate(
-      { about: editor.getJSON() as DispatchDocument },
-      {
-        onSuccess: () => {
-          setDirty(false);
-          setSaved(true);
-        },
-      },
-    );
+    update.mutate({ about: editor.getJSON() as DispatchDocument }, { onSuccess: saving() });
   };
 
   return (
@@ -454,7 +449,7 @@ export function SiteAboutEditor() {
             Save About page
           </Button>
           <p role="status" className="text-[13px] text-success">
-            {saved ? 'Saved.' : ''}
+            {update.isSuccess && !dirty ? 'Saved.' : ''}
           </p>
         </div>
       ) : (
@@ -493,7 +488,7 @@ function PageForm({ page }: { page: SitePage }) {
   const landingOn = useChannelFlag(channel.id, 'landing_pages') === true;
   const forms = useLandingForms(channel.id, landingOn);
   const [landingFormId, setLandingFormId] = useState(page.landingFormId ?? '');
-  const [dirty, setDirty] = useState(false);
+  const { dirty, edited, saving } = useUnsavedEdits();
   const [saved, setSaved] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const contentChanged = useRef(false);
@@ -504,33 +499,32 @@ function PageForm({ page }: { page: SitePage }) {
     label: 'Page content',
     onChange: () => {
       contentChanged.current = true;
-      setDirty(true);
-      setSaved(null);
+      edited();
     },
   });
-  useLeaveWarning(dirty);
   const published = page.status === 'published';
-
-  const touch = () => {
-    setDirty(true);
-    setSaved(null);
-  };
 
   const save = (status?: SitePage['status']) => {
     if (!editor) return;
+    const sentSlug = slug.trim();
+    const sentContent = contentChanged.current;
+    const stored = saving();
+    contentChanged.current = false;
     update.mutate(
       {
         title,
-        slug: slug.trim(),
+        slug: sentSlug,
         inNav,
         ...(landingOn ? { landingFormId: landingFormId || null } : {}),
-        ...(contentChanged.current ? { content: editor.getJSON() as DispatchDocument } : {}),
+        ...(sentContent ? { content: editor.getJSON() as DispatchDocument } : {}),
         ...(status ? { status } : {}),
       },
       {
+        onError: () => {
+          contentChanged.current ||= sentContent;
+        },
         onSuccess: (next) => {
-          contentChanged.current = false;
-          setDirty(false);
+          stored();
           setSaved(
             status === 'published'
               ? 'Published.'
@@ -538,7 +532,8 @@ function PageForm({ page }: { page: SitePage }) {
                 ? 'Moved back to draft.'
                 : 'Saved.',
           );
-          setSlug(next.slug);
+          // The stored address, unless another one is being typed.
+          setSlug((now) => (now.trim() === sentSlug ? next.slug : now));
         },
       },
     );
@@ -574,7 +569,7 @@ function PageForm({ page }: { page: SitePage }) {
             disabled={!canEdit}
             onChange={(e) => {
               setTitle(e.target.value);
-              touch();
+              edited();
             }}
             error={error?.field('title')}
           />
@@ -586,7 +581,7 @@ function PageForm({ page }: { page: SitePage }) {
             disabled={!canEdit}
             onChange={(e) => {
               setSlug(e.target.value.toLowerCase());
-              touch();
+              edited();
             }}
             className="font-mono text-[13px]"
             hint={<span className="break-all">{`${settings.url}/${slug || '…'}`}</span>}
@@ -604,7 +599,7 @@ function PageForm({ page }: { page: SitePage }) {
             disabled={!canEdit}
             onChange={(checked) => {
               setInNav(checked);
-              touch();
+              edited();
             }}
           />
           {landingOn && (
@@ -616,7 +611,7 @@ function PageForm({ page }: { page: SitePage }) {
               allowNone
               onChange={(id) => {
                 setLandingFormId(id);
-                touch();
+                edited();
               }}
               error={error?.field('landingFormId')}
             />
@@ -693,6 +688,7 @@ function PageForm({ page }: { page: SitePage }) {
                     void navigate({
                       to: '/site/$channelId/pages',
                       params: { channelId: channel.id },
+                      ignoreBlocker: true,
                     }),
                 })
               }

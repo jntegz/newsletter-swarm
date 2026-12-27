@@ -15,6 +15,9 @@
 //                   of List-Unsubscribe, and DMARC aggregate reports to
 //                   dmarc+<sendingDomainId>@<DMARC_MAIL_DOMAIN> (Phase 7): parsed into
 //                   dmarc_reports, the raw file kept in R2 REPORTS.
+//
+// An event can arrive before the send worker has recorded the email it is about. It is refused
+// with 503 (an email with a temporary failure), so the provider sends it again a little later.
 import {
   checkLinkEnv,
   DMARC_LIMITS,
@@ -33,9 +36,11 @@ import {
   claimWebhookId,
   dmarcDomainIdFromAddress,
   ingestDmarcMessage,
+  isUnrecorded,
   isPlainEnvelopeSender,
   isSnsHost,
   mailgunToSesEvent,
+  mayBeUnrecorded,
   parseSnsMessage,
   POSTMARK_EVENT_ID_LIFETIME_MS,
   readAnyBounceCode,
@@ -60,6 +65,7 @@ import {
   type SvixScope,
 } from '@swarm/engine';
 import {
+  ApiError,
   BaseEnvSchema,
   binding,
   createLogger,
@@ -144,6 +150,10 @@ useRuntime(app, { service: 'events', parseEnv });
 
 const log = createLogger({ service: 'events' });
 
+/** Applying these again changes nothing, so they need no claim: one arrives for every email sent. */
+const isRepeatable = (event: SesEvent) =>
+  (event.eventType ?? event.notificationType) === 'Delivery';
+
 /**
  * Applies the event of a verified Svix webhook once per svix-id. A repeat is answered 200, which
  * stops the sender retrying; an id whose event fails is released so the retry is applied.
@@ -154,6 +164,7 @@ async function applySvixEvent(
   scope: SvixScope,
   event: SesEvent,
 ) {
+  if (isRepeatable(event)) return c.json({ data: await applyEvent(env, event, c.executionCtx) });
   const id = c.req.header('svix-id') as string;
   if (!(await claimSvixId(env.DB, scope, id))) {
     return c.json({ data: { handled: false, kind: 'replay' } });
@@ -174,6 +185,7 @@ async function applyEventOnce(
   lifetimeMs: number,
   event: SesEvent,
 ) {
+  if (isRepeatable(event)) return c.json({ data: await applyEvent(env, event, c.executionCtx) });
   if (!(await claimWebhookId(env.DB, key, lifetimeMs))) {
     return c.json({ data: { handled: false, kind: 'replay' } });
   }
@@ -185,14 +197,27 @@ async function applyEventOnce(
   }
 }
 
-/** Applies a provider event. Unknown deliveries are acknowledged too: retrying would never find them. */
+/** The email was sent moments ago and has no row yet: the sender tries again and finds it. */
+const notRecordedYet = () =>
+  new ApiError('unavailable', 'This email is still being recorded. Send the event again shortly.');
+
+/**
+ * Applies a provider event. Unknown deliveries are acknowledged too: retrying would never find
+ * them. Throws notRecordedYet for one that a retry will find.
+ */
 async function applyEvent(
   env: ReturnType<typeof parseEnv>,
   event: SesEvent,
   ctx: { waitUntil(promise: Promise<unknown>): void },
   options: { corroborate?: boolean } = {},
 ) {
-  const { memberChangedIn, ...result } = await applySesEvent(env.DB, event, Date.now(), options);
+  const { memberChangedIn, early, ...result } = await applySesEvent(
+    env.DB,
+    event,
+    Date.now(),
+    options,
+  );
+  if (early) throw notRecordedYet();
   if (result.rampPaused) log.warn('reputation ramp paused', { reason: result.rampPaused });
   if (memberChangedIn) {
     ctx.waitUntil(queueChannelChanged(env.PUBLIC_QUEUE, memberChangedIn));
@@ -340,6 +365,7 @@ app.post('/postmark', async (c) => {
   const unsubscribed = postmarkUnsubscribedDelivery(payload);
   if (unsubscribed) {
     const result = await unsubscribeDelivery(env.DB, unsubscribed);
+    if (!result && (await isUnrecorded(env.DB, unsubscribed))) throw notRecordedYet();
     return c.json({ data: { handled: result !== null, kind: 'unsubscribe' } });
   }
   const event = postmarkToSesEvent(payload);
@@ -484,6 +510,8 @@ async function handleBounceMessage(
   const sent = await env.DB.prepare('SELECT sent_at, email FROM deliveries WHERE id = ?1')
     .bind(deliveryId)
     .first<{ sent_at: number; email: string }>();
+  // Thrown, so Email Routing answers with a temporary failure and the mail server tries again.
+  if (!sent && mayBeUnrecorded(deliveryId)) throw notRecordedYet();
   if (!sent || sent.sent_at < Date.now() - BOUNCE_ACCEPT_WINDOW_MS) {
     log.info('dropped a bounce for an email sent too long ago', { deliveryId });
     return;
@@ -545,6 +573,7 @@ export async function handleEmail(
     return;
   }
   const result = await unsubscribeDelivery(env.DB, deliveryId);
+  if (!result && (await isUnrecorded(env.DB, deliveryId))) throw notRecordedYet();
   if (!result) message.setReject('Unknown address');
   else log.info('unsubscribed by email', { deliveryId });
 }

@@ -45,8 +45,10 @@ import {
   triggerButtons,
   type SimAction,
 } from '../capture/simulator';
+import { NOTHING_TO_SAVE, createSaveQueue, type SaveStatus } from '../editor/saveQueue';
 import * as Icon from '../icons';
 import { useSession } from '../session';
+import { useUnsavedGuard } from '../shell/unsaved';
 import { FormStatusPill } from './CaptureForms';
 import { FormSettings } from './FormSettings';
 import { PlacementSection } from '../capture/PlacementEditor';
@@ -82,8 +84,13 @@ export function FormBuilderPage({ formId }: { formId: string }) {
   );
 }
 
-type SaveState = 'saved' | 'unsaved' | 'saving' | 'error' | 'invalid';
+type SaveState = SaveStatus['state'] | 'invalid';
 type Tab = 'build' | 'embed' | 'stats';
+
+interface FormDraft {
+  name: string;
+  config: Config;
+}
 
 const SAVE_LABEL: Record<SaveState, string> = {
   saved: 'All changes saved',
@@ -102,76 +109,75 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
   const canWrite = RANK[role] >= RANK.author;
   const canPublish = RANK[role] >= RANK.editor;
 
-  const save = useSaveCaptureForm(id);
   const [name, setName] = useState(initial.name);
   const [config, setConfig] = useState<Config>(initial.draft);
-  const [saveState, setSaveState] = useState<SaveState>('saved');
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const latest = useRef({ name: initial.name, config: initial.draft });
-  const dirty = useRef(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const [status, setStatus] = useState<SaveStatus>(NOTHING_TO_SAVE);
+  // The last edit left the form in a state that can't be saved, so what is on screen isn't stored.
+  const [heldBack, setHeldBack] = useState(false);
+  const latest = useRef<FormDraft>({ name: initial.name, config: initial.draft });
+  /** The latest draft that may be saved: an invalid one is never sent. */
+  const savable = useRef<FormDraft>({ name: initial.name, config: initial.draft });
+  const deleted = useRef(false);
   const issues = useMemo(() => validateConfig(config), [config]);
 
-  /** Saves the latest valid draft. Saves run one at a time, in order. */
-  const flush = useCallback(() => {
-    clearTimeout(timer.current);
-    if (!dirty.current) return queue.current;
-    const { name: nextName, config: nextConfig } = latest.current;
-    if (!nextName.trim() || validateConfig(nextConfig).length) {
-      setSaveState('invalid');
-      return queue.current;
-    }
-    dirty.current = false;
-    setSaveState('saving');
-    queue.current = queue.current
-      .then(() => save.mutateAsync({ name: nextName.trim(), config: nextConfig }))
-      .then(() => {
-        setSaveError(null);
-        setSaveState(dirty.current ? 'unsaved' : 'saved');
-      })
-      .catch((error: Error) => {
-        dirty.current = true;
-        setSaveState('error');
-        setSaveError(error.message);
-      });
-    return queue.current;
-  }, [save]);
+  // mutateAsync stays the same across renders, so the queue lives as long as the builder.
+  const { mutateAsync: writeForm } = useSaveCaptureForm(id);
+  // The queue only reads the refs later, from timers and events, never during this render.
+  // eslint-disable-next-line react-hooks/refs
+  const [saves] = useState(() =>
+    createSaveQueue<FormDraft>({
+      debounceMs: AUTOSAVE_MS,
+      read: () => ({ name: savable.current.name.trim(), config: savable.current.config }),
+      // A deleted form has nothing left to save, and the queue would keep trying.
+      write: (draft) => (deleted.current ? Promise.resolve() : writeForm(draft)),
+      onChange: setStatus,
+    }),
+  );
+  /** For saves nothing waits on. A failure shows on the page, and the queue tries again. */
+  const saveSoon = () => void saves.flush().catch(() => undefined);
 
-  const changed = useCallback(() => {
-    dirty.current = true;
-    setSaveState('unsaved');
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => void flush(), AUTOSAVE_MS);
-  }, [flush]);
+  const change = useCallback(
+    (next: FormDraft) => {
+      latest.current = next;
+      const valid = !!next.name.trim() && !validateConfig(next.config).length;
+      setHeldBack(!valid);
+      if (!valid) return;
+      savable.current = next;
+      saves.changed();
+    },
+    [saves],
+  );
 
   const editConfig = useCallback(
     (update: (config: Config) => Config) => {
       const next = update(latest.current.config);
-      latest.current = { ...latest.current, config: next };
       setConfig(next);
-      changed();
+      change({ ...latest.current, config: next });
     },
-    [changed],
+    [change],
   );
 
   const editName = (value: string) => {
-    latest.current = { ...latest.current, name: value };
     setName(value);
-    changed();
+    change({ ...latest.current, name: value });
   };
 
-  // Warn before leaving with unsaved work; save what we have when the page unmounts.
+  const saveState: SaveState = heldBack ? 'invalid' : status.state;
+  // Leaving saves everything that can be saved; only an invalid draft would be lost.
+  useUnsavedGuard(heldBack);
+
+  // Warn before closing the tab with unsaved work. Leaving the builder inside the app saves it,
+  // and the warning stays until that save is done.
   useEffect(() => {
     const beforeUnload = (event: BeforeUnloadEvent) => {
-      if (dirty.current) event.preventDefault();
+      if (saves.pending()) event.preventDefault();
     };
+    saves.open();
     window.addEventListener('beforeunload', beforeUnload);
     return () => {
-      window.removeEventListener('beforeunload', beforeUnload);
-      void flush();
+      saves.close(() => window.removeEventListener('beforeunload', beforeUnload));
     };
-  }, [flush]);
+  }, [saves]);
 
   const [tab, setTab] = useState<Tab>('build');
   const [publishing, setPublishing] = useState(false);
@@ -216,7 +222,7 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
               size="sm"
               disabled={invalid}
               onClick={() => {
-                void flush();
+                saveSoon();
                 setPublishing(true);
               }}
             >
@@ -226,13 +232,13 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
         </div>
       </div>
 
-      {saveError && (
+      {status.error && (
         <div className="mb-4">
           <ErrorNotice
             title="Your latest changes are not saved"
-            message={saveError}
+            message={status.error}
             action={
-              <Button variant="ghost" size="sm" onClick={() => void flush()}>
+              <Button variant="ghost" size="sm" onClick={saveSoon}>
                 Try again
               </Button>
             }
@@ -310,7 +316,7 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
             form={live}
             canPublish={canPublish}
             onPublish={() => {
-              void flush();
+              saveSoon();
               setPublishing(true);
             }}
           />
@@ -335,7 +341,12 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
         <PublishDialog
           form={live}
           draft={config}
-          flush={() => flush().then(() => !dirty.current)}
+          flush={() =>
+            saves.flush().then(
+              () => !heldBack,
+              () => false,
+            )
+          }
           onClose={() => setPublishing(false)}
           onPublished={(version) => {
             setPublishing(false);
@@ -348,7 +359,7 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
         <HistoryDialog
           form={live}
           canRestore={canWrite}
-          flush={flush}
+          flush={saves.flush}
           onClose={() => setHistory(false)}
           onRestored={() => {
             setHistory(false);
@@ -356,7 +367,13 @@ function Builder({ initial, onReplaced }: { initial: CaptureForm; onReplaced: ()
           }}
         />
       )}
-      {deleting && <DeleteDialog form={live} onClose={() => setDeleting(false)} />}
+      {deleting && (
+        <DeleteDialog
+          form={live}
+          onClose={() => setDeleting(false)}
+          onDeleted={() => (deleted.current = true)}
+        />
+      )}
     </>
   );
 }
@@ -624,6 +641,7 @@ function HistoryDialog({
   const versions = useQuery(captureVersionsQuery(form.id));
   const seats = useQuery(seatsQuery(workspace.id));
   const restore = useRestoreCaptureVersion(form.id);
+  const [unsaved, setUnsaved] = useState(false);
   const publisher = (operatorId: string | null) => {
     if (!operatorId) return 'Unknown';
     if (operatorId === me.operator.id) return 'You';
@@ -672,7 +690,14 @@ function HistoryDialog({
                   loading={restore.isPending && restore.variables === v.version}
                   onClick={() =>
                     // Save pending edits first, so they can't overwrite the restored draft.
-                    void flush().then(() => restore.mutate(v.version, { onSuccess: onRestored }))
+                    void flush().then(
+                      () => {
+                        setUnsaved(false);
+                        restore.mutate(v.version, { onSuccess: onRestored });
+                      },
+                      // The queue tries a failed save again, and that would undo the restore.
+                      () => setUnsaved(true),
+                    )
                   }
                 >
                   Restore to draft
@@ -681,6 +706,14 @@ function HistoryDialog({
             </li>
           ))}
         </ul>
+      )}
+      {unsaved && (
+        <div className="mt-3">
+          <ErrorNotice
+            title="Not restored"
+            message="Your latest changes could not be saved, and saving them later would replace the restored version. Try again in a moment."
+          />
+        </div>
       )}
       {restore.error && (
         <div className="mt-3">
@@ -691,7 +724,15 @@ function HistoryDialog({
   );
 }
 
-function DeleteDialog({ form, onClose }: { form: CaptureForm; onClose: () => void }) {
+function DeleteDialog({
+  form,
+  onClose,
+  onDeleted,
+}: {
+  form: CaptureForm;
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
   const navigate = useNavigate();
   const remove = useDeleteCaptureForm(form);
   return (
@@ -710,8 +751,14 @@ function DeleteDialog({ form, onClose }: { form: CaptureForm; onClose: () => voi
             loading={remove.isPending}
             onClick={() =>
               remove.mutate(undefined, {
-                onSuccess: () =>
-                  void navigate({ to: '/forms', search: { channel: form.channelId } }),
+                onSuccess: () => {
+                  onDeleted();
+                  void navigate({
+                    to: '/forms',
+                    search: { channel: form.channelId },
+                    ignoreBlocker: true,
+                  });
+                },
               })
             }
           >

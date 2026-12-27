@@ -726,7 +726,8 @@ export async function decideCohortSample(
 
 /**
  * The minute cron's hook: decides every due Split Test and Cohort Sample (a bounded batch per
- * run; the rest wait for the next minute).
+ * run; the rest wait for the next minute). One that fails doesn't keep the others waiting: it
+ * stays due, and the failures are thrown together once every one has had its turn.
  */
 export async function decideHoldBacks(
   env: HoldBackEnv,
@@ -743,10 +744,27 @@ export async function decideHoldBacks(
     now,
   );
   const result = { promoted: 0, extended: 0, halted: 0 };
-  for (const { id } of tests) if (await decideSplitTest(env, id, now)) result.promoted++;
+  const failures: { id: string; error: unknown }[] = [];
+  for (const { id } of tests) {
+    try {
+      if (await decideSplitTest(env, id, now)) result.promoted++;
+    } catch (error) {
+      failures.push({ id, error });
+    }
+  }
   for (const { id } of samples) {
-    const outcome = await decideCohortSample(env, id, now);
-    if (outcome) result[outcome]++;
+    try {
+      const outcome = await decideCohortSample(env, id, now);
+      if (outcome) result[outcome]++;
+    } catch (error) {
+      failures.push({ id, error });
+    }
+  }
+  if (failures.length) {
+    throw new AggregateError(
+      failures.map((f) => f.error),
+      `Not decided: ${failures.map((f) => `${f.id} (${(f.error as Error)?.message ?? String(f.error)})`).join(', ')}`,
+    );
   }
   return result;
 }

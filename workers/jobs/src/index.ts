@@ -71,6 +71,7 @@ import { runSponsorLinkReissue } from './handlers/sponsor-links';
 import { publishDueSiteDesigns } from './handlers/siteDesign';
 import { recheckSsoDomainProofs } from './handlers/sso';
 import { consumeWebhooks, pruneWebhookData, runWebhooksMinute } from './handlers/webhooks';
+import { oncePer } from './periodic';
 import { flowsVault, ownStripeKeyFetch, payPalVault, recordVaultHeartbeat } from './vault';
 
 export const app = new Hono<{ Variables: RuntimeVariables }>();
@@ -231,6 +232,18 @@ function cronSteps() {
   };
 }
 
+const HOUR_MS = 3_600_000;
+/** Engagement history past its limit: a pass an hour, as nobody waits for it to the minute. */
+const HISTORY_RETENTION = { name: 'cron:engagement-history', everyMs: HOUR_MS };
+/** Profiles of people who left, kept for a year or more: a pass a day reads them all. */
+const DEPARTED_PROFILES = { name: 'cron:departed-profiles', everyMs: 24 * HOUR_MS };
+/** Inactive readers: a pass a day, from 14:00 UTC, so the notices arrive while most are awake. */
+const INACTIVE_READERS = {
+  name: 'cron:inactive-readers',
+  everyMs: 24 * HOUR_MS,
+  offsetMs: 14 * HOUR_MS,
+};
+
 /** The work for one cron firing. */
 export async function runScheduled(env: JobsEnv, cron: string, now: number): Promise<void> {
   // Each step catches its own errors, so one that keeps failing doesn't hold up the rest.
@@ -317,13 +330,24 @@ export async function runScheduled(env: JobsEnv, cron: string, now: number): Pro
     steps.done();
     return;
   }
-  const hostnames = webHostnames(env);
+  // Side by side: none of them waits for another, and all of them have finished before the run
+  // reports a failure, so a step that fails can't cut off one that is halfway.
+  const step = async (name: string, work: () => Promise<unknown>) => {
+    try {
+      await work();
+    } catch (error) {
+      steps.failed(name)(error);
+    }
+  };
   await Promise.all([
     // Membership levels: grace expiry, ended comp and gift grants, Gift Pass reminders, unclaimed
     // Gift Passes and scheduled price changes.
-    stripeForAllAccounts({ ...env, ownKeyFetch: ownStripeKeyFetch(env) })
-      .then((stripe) => runPaymentsLifecycle(env.DB, stripe, now, paymentsMail(env)))
-      .then((result) => log.info('payments lifecycle', { ...result })),
+    step('payments lifecycle', async () => {
+      const stripe = await stripeForAllAccounts({ ...env, ownKeyFetch: ownStripeKeyFetch(env) });
+      const result = await runPaymentsLifecycle(env.DB, stripe, now, paymentsMail(env));
+      if (result.migrationFailures) log.warn('payments lifecycle', { ...result });
+      else log.info('payments lifecycle', { ...result });
+    }),
     // PayPal: subscription state compared with PayPal's own, a bounded few reads per Channel, so a
     // missed or unfinished webhook grants or ends access late rather than never.
     reconcilePayPal(env.DB, payPalVault(env), now)
@@ -332,25 +356,26 @@ export async function runScheduled(env: JobsEnv, cron: string, now: number): Pro
         else if (result.applied) log.info('paypal reconciled', { ...result });
       })
       .catch((error: Error) => log.warn('paypal reconciliation failed', { error: error.message })),
-    maintainMembers(env, now),
-    pruneMemberSendHours(env.DB, now),
+    step('subscriber maintenance', () => maintainMembers(env, now)),
+    step('send hour pruning', () => pruneMemberSendHours(env.DB, now)),
     // Engagement retention: deliveries, opens, clicks and per-send copies past the workspace's
-    // limit stop naming the person; counts stay. Bounded batches, so a backlog spreads over runs.
-    anonymiseExpiredEngagement(env.DB, now).then(
-      (result) => {
-        if (result.deliveries || result.copiesDeleted || result.copiesCleared) {
-          log.info('engagement history anonymised', { ...result });
-        }
-      },
-      (error: Error) => log.warn('engagement retention failed', { error: error.message }),
-    ),
+    // limit stop naming the person; counts stay. Bounded batches, so a backlog spreads over runs:
+    // a pass that still found something is followed by another one five minutes later.
+    oncePer(env.DB, HISTORY_RETENTION, now, async () => {
+      const result = await anonymiseExpiredEngagement(env.DB, now);
+      if (result.deliveries || result.copiesDeleted || result.copiesCleared) {
+        log.info('engagement history anonymised', { ...result });
+      }
+      return Object.values(result).some((changed) => changed > 0);
+    }).catch((error: Error) => log.warn('engagement retention failed', { error: error.message })),
     // Record lifetimes (lifetimes.ts): departed subscribers' profiles past the workspace's period,
     // and deleted publications past their restore window, a bounded batch per run.
-    reduceDepartedMembers(env.DB, now).then(
-      (reduced) => {
-        if (reduced) log.info('departed subscribers reduced', { reduced });
-      },
-      (error: Error) => log.warn('departed subscriber reduction failed', { error: error.message }),
+    oncePer(env.DB, DEPARTED_PROFILES, now, async () => {
+      const reduced = await reduceDepartedMembers(env.DB, now);
+      if (reduced) log.info('departed subscribers reduced', { reduced });
+      return reduced > 0;
+    }).catch((error: Error) =>
+      log.warn('departed subscriber reduction failed', { error: error.message }),
     ),
     purgeDeletedChannels(env.DB, now).then(
       (purged) => {
@@ -377,16 +402,33 @@ export async function runScheduled(env: JobsEnv, cron: string, now: number): Pro
       (error: Error) => log.warn('payment reference expiry failed', { error: error.message }),
     ),
     // Inactive readers: a notice first, then the unsubscribe after the grace period.
-    sunsetInactiveMembers(audienceDeps(env, now), now).then((result) =>
-      log.info('inactive readers', { ...result }),
+    step('inactive readers', () =>
+      oncePer(env.DB, INACTIVE_READERS, now, async () => {
+        const { failures, more, ...counts } = await sunsetInactiveMembers(
+          audienceDeps(env, now),
+          now,
+        );
+        log.info('inactive readers', { ...counts, more });
+        for (const { id, error } of failures) {
+          log.error('inactive reader not handled', { id, error: (error as Error)?.message });
+        }
+        // The pass goes on either way: these are tried again tomorrow, not in every run.
+        if (failures.length) {
+          steps.failed('inactive readers')(new Error(`${failures.length} not handled`));
+        }
+        return more;
+      }),
     ),
-    refreshDueCircles(env, now),
+    step('due segments', () => refreshDueCircles(env, now)),
     // Pending web hostnames, a bounded batch per run.
-    hostnames ? refreshPendingHostnames(env.DB, hostnames, now) : null,
+    step('web hostnames', async () => {
+      const hostnames = webHostnames(env);
+      if (hostnames) await refreshPendingHostnames(env.DB, hostnames, now);
+    }),
     // Incremental exports to operators' buckets, and expired Privacy Center export files (Phase 7).
-    runExportDestinations(env, now),
+    step('export destinations', () => runExportDestinations(env, now)),
     // Audit chains: every workspace verified once a day, a bounded batch per run.
-    verifyAuditChains(env, now),
+    step('audit chain verification', () => verifyAuditChains(env, now)),
     // SSO domain proof: every verified domain looked up again once a day, a bounded batch per run.
     recheckSsoDomainProofs(env, now).catch((error: Error) =>
       log.warn('sso domain re-check failed', { error: error.message }),
@@ -397,6 +439,7 @@ export async function runScheduled(env: JobsEnv, cron: string, now: number): Pro
       (error: Error) => log.warn('scheduled site designs failed', { error: error.message }),
     ),
   ]);
+  steps.done();
 }
 
 export default {

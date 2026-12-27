@@ -14,7 +14,7 @@ import {
   type ProviderDnsRecord,
   type DomainIdentityStatus,
 } from './ses';
-import { IdentityExistsError } from './errors';
+import { IdentityExistsError, type MailProviderError } from './errors';
 export * from './embeds';
 
 export interface Address {
@@ -54,6 +54,15 @@ export interface MailAdapter {
   send(mail: OutgoingMail): Promise<SentMail>;
   /** Sends a Broadcast batch keeps in flight at once; absent means 10. */
   readonly maxConcurrency?: number;
+  /**
+   * Sends several messages in one request, when the service has one for that. Each answer is at
+   * its message's index: what `send` would have returned, or the error it would have thrown. It
+   * throws when the service refused the request as a whole, and then none of them went out unless
+   * the error is retryable (then nobody knows, as with `send`).
+   */
+  sendMany?(mails: OutgoingMail[]): Promise<(SentMail | MailProviderError)[]>;
+  /** The most messages `sendMany` takes at once. */
+  readonly maxBatch?: number;
 }
 
 export interface StoredMail extends OutgoingMail {

@@ -20,7 +20,6 @@ async function setSession(s: Session, sql: string, ...values: unknown[]) {
   await env.DB.prepare(sql.replace('$hash', `'${hash}'`))
     .bind(...values)
     .run();
-  await env.CACHE.delete(`sess:v2:${hash}`);
 }
 
 const flagRow = () =>

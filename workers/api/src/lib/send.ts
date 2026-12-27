@@ -22,7 +22,7 @@ import {
   withRecommendedDmarc,
   type SendQueue,
 } from '@swarm/engine';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import {
   MAX_SNIPPET_BLOCKS,
   countSnippetBlocks,
@@ -31,7 +31,7 @@ import {
 } from '@swarm/mail';
 import { ApiError } from '@swarm/runtime';
 import type { ChannelAccess } from '@swarm/db';
-import { requireChannel } from './access';
+import { requireAuth, requireChannel, tenantRows } from './access';
 import { actorAudit, type Actor } from './actor';
 import { appendAudit } from './audit';
 import { env, type AppContext, type AuthContext } from './context';
@@ -65,20 +65,24 @@ export async function requireOwned(
   if (!owned) throw new Error(`no ownership rule for ${kind}`);
   const notFound = new ApiError('not_found', `${owned.label} not found.`);
   const authorOwned = kind === 'dispatch' && minimum === 'author';
-  const row = await first<{ channel_id: string; created_by: string | null }>(
-    env(c).DB,
-    `SELECT channel_id, ${authorOwned ? 'created_by' : 'NULL AS created_by'} FROM ${owned.table} WHERE id = ?1`,
-    id,
-  );
-  if (!row) throw notFound;
+  // The route policy read this row when the path names it (lib/policy.ts).
+  const row =
+    tenantRows(requireAuth(c)).get(`${owned.table}:${id}`) ??
+    (await first<{ channelId: string; createdBy: string | null }>(
+      env(c).DB,
+      `SELECT channel_id AS channelId, ${authorOwned ? 'created_by' : 'NULL'} AS createdBy
+         FROM ${owned.table} WHERE id = ?1`,
+      id,
+    ));
+  if (!row?.channelId) throw notFound;
   let access: ChannelAccess & { auth: AuthContext };
   try {
-    access = await requireChannel(c, row.channel_id, minimum);
+    access = await requireChannel(c, row.channelId, minimum);
   } catch (error) {
     if (error instanceof ApiError && error.code === 'not_found') throw notFound;
     throw error;
   }
-  if (authorOwned && access.role === 'author' && row.created_by !== access.auth.operatorId) {
+  if (authorOwned && access.role === 'author' && row.createdBy !== access.auth.operatorId) {
     throw new ApiError('forbidden', 'Authors can change only the posts they created.');
   }
   return access;
@@ -197,7 +201,7 @@ export async function rawHtmlAllowed(
   access: Pick<ChannelAccess, 'workspaceId' | 'channelId'>,
 ): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('raw_html_mode', {
+  return cachedFlags(e).enabled('raw_html_mode', {
     workspaceId: access.workspaceId,
     channelId: access.channelId,
   });
@@ -209,7 +213,7 @@ export async function sendFeatures(
   access: Pick<ChannelAccess, 'workspaceId' | 'channelId'>,
 ): Promise<SendFeatures> {
   const e = env(c);
-  const flags = new FlagService(new D1FlagStore(e.DB, e.CACHE));
+  const flags = cachedFlags(e);
   const scope = { workspaceId: access.workspaceId, channelId: access.channelId };
   const [splitTests, cohortSampling, smartBlocks, bestTime] = await Promise.all([
     flags.enabled('split_tests', scope),
@@ -255,7 +259,7 @@ export async function checkBlockVisibility(
   const e = env(c);
   // A linked snippet's blocks count: the snippet may have been saved while the flag was on.
   if (!usesBlockVisibility(await resolveSnippets(e.DB, access.channelId, content))) return;
-  const on = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('block_visibility', {
+  const on = await cachedFlags(e).enabled('block_visibility', {
     workspaceId: access.workspaceId,
     channelId: access.channelId,
   });
@@ -275,7 +279,7 @@ export async function checkSnippets(
   const count = countSnippetBlocks(content);
   if (!count) return;
   const e = env(c);
-  const on = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('snippets', {
+  const on = await cachedFlags(e).enabled('snippets', {
     workspaceId: access.workspaceId,
     channelId: access.channelId,
   });

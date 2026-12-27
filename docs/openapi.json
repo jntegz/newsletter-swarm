@@ -45889,7 +45889,7 @@
           "Payments"
         ],
         "summary": "Start connecting Stripe",
-        "description": "Admin role. Returns Stripe's Connect page; the operator returns through the callback to Settings → Payments. A Channel with a connected account must disconnect it first.",
+        "description": "Admin role. Returns Stripe's Connect page; the operator returns through the callback to Settings → Payments. A Channel with a connected account must disconnect it first. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one); the other owners and admins are emailed.",
         "parameters": [
           {
             "schema": {
@@ -46031,7 +46031,7 @@
           "Payments"
         ],
         "summary": "Disconnect Stripe",
-        "description": "Admin role. Removes the platform from the Stripe account. Existing Member subscriptions keep their rows; Stripe stops sending their events, so new purchases are no longer possible.",
+        "description": "Admin role. Removes the platform from the Stripe account. Existing Member subscriptions keep their rows; Stripe stops sending their events, so new purchases are no longer possible. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one); the other owners and admins are emailed.",
         "parameters": [
           {
             "schema": {
@@ -46111,7 +46111,7 @@
           "Payments"
         ],
         "summary": "Connect Stripe with a restricted key",
-        "description": "Owner role, flag stripe_own_key. Takes a restricted key (rk_…) only. Swarm checks it, creates a webhook endpoint for this publication and stores the key and the signing secret encrypted. The key is never returned. A new key for the same Stripe account replaces the old one.",
+        "description": "Owner role, flag stripe_own_key. Takes a restricted key (rk_…) only. Swarm checks it, creates a webhook endpoint for this publication and stores the key and the signing secret encrypted. The key is never returned. A new key for the same Stripe account replaces the old one. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one); the other owners and admins are emailed.",
         "parameters": [
           {
             "schema": {
@@ -46363,7 +46363,7 @@
           "Payments"
         ],
         "summary": "Connect PayPal",
-        "description": "Owner role, flag paypal_memberships. Checks the client ID and secret, creates a webhook for this publication and stores the secret encrypted. The secret is never returned.",
+        "description": "Owner role, flag paypal_memberships. Checks the client ID and secret, creates a webhook for this publication and stores the secret encrypted. The secret is never returned. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one); the other owners and admins are emailed.",
         "parameters": [
           {
             "schema": {
@@ -46461,7 +46461,7 @@
           "Payments"
         ],
         "summary": "Disconnect PayPal",
-        "description": "Owner role. Deletes the webhook and forgets the secret. Existing subscriptions keep charging in PayPal until they are canceled there.",
+        "description": "Owner role. Deletes the webhook and forgets the secret. Existing subscriptions keep charging in PayPal until they are canceled there. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one); the other owners and admins are emailed.",
         "parameters": [
           {
             "schema": {
@@ -52749,7 +52749,7 @@
           "OAuth apps"
         ],
         "summary": "Register an OAuth app",
-        "description": "A confidential app gets a client secret, shown once in this response; a public app (a browser or mobile app) has none and relies on PKCE alone. Limited per plan.",
+        "description": "A confidential app gets a client secret, shown once in this response; a public app (a browser or mobile app) has none and relies on PKCE alone. Limited per plan. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one).",
         "parameters": [
           {
             "schema": {
@@ -52849,7 +52849,7 @@
           "OAuth apps"
         ],
         "summary": "Change an OAuth app",
-        "description": "Fewer scopes apply at once to every token already issued. More scopes reach existing grants only after the app asks again. A new name, redirect URI or homepage, or more scopes, return the app’s App Directory listing to draft.",
+        "description": "Fewer scopes apply at once to every token already issued. More scopes reach existing grants only after the app asks again. A new name, redirect URI or homepage, or more scopes, return the app’s App Directory listing to draft. Changing redirect URIs or scopes needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one).",
         "parameters": [
           {
             "schema": {
@@ -53010,7 +53010,7 @@
           "OAuth apps"
         ],
         "summary": "Replace a confidential app’s client secret",
-        "description": "The new secret is shown once. The old one stops working immediately; tokens already issued keep working.",
+        "description": "The new secret is shown once. The old one stops working immediately; tokens already issued keep working. Needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one).",
         "parameters": [
           {
             "schema": {
@@ -53454,7 +53454,7 @@
           "OAuth"
         ],
         "summary": "Allow or deny an app",
-        "description": "Allow needs the admin role on the chosen workspace and creates a grant with a single-use code (60 seconds); the workspace’s other owners and admins are emailed the app, its scopes and where to revoke it. Either way the answer is the URL to send the browser to.",
+        "description": "Allow needs the admin role on the chosen workspace and creates a grant with a single-use code (60 seconds); the workspace’s other owners and admins are emailed the app, its scopes and where to revoke it. It needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one). Deny needs none of that. Either way the answer is the URL to send the browser to.",
         "requestBody": {
           "required": true,
           "content": {

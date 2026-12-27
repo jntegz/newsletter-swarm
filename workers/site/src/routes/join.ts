@@ -104,7 +104,7 @@ joinRoutes.get('/_swarm/join/:token/name', async (c) => {
   const token = c.req.param('token');
   const claims = await read(c);
   if (!claims) return expired(c);
-  const form = await siteForm(c.get('env'), c.get('channel'), claims.formId);
+  const form = await siteForm(c, claims.formId);
   const label = (key: string, fallback: string) =>
     form?.config.fields.find((f) => f.key === key)?.label || fallback;
   return joinPage(
@@ -205,7 +205,7 @@ joinRoutes.get('/_swarm/join/:token/done', async (c) => {
     noReferrer(c);
     return c.redirect(`${env.CAPTURE_ORIGIN.replace(/\/$/, '')}${claims.journey}`, 303);
   }
-  const form = await siteForm(env, c.get('channel'), claims.formId);
+  const form = await siteForm(c, claims.formId);
   const message =
     form?.config.success.type === 'message' ? form.config.success.message : 'You are all set.';
   return joinPage(

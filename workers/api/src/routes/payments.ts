@@ -39,6 +39,11 @@ import { signToken, verifyToken } from '@swarm/tokens';
 import type { ApiEnv } from '../env';
 import { checkSessionReach, requireChannel } from '../lib/access';
 import { platformStripe } from '../lib/levels';
+import {
+  PAYMENT_STEP_UP,
+  noticePaymentAccount,
+  requirePaymentStepUp,
+} from '../lib/payment-accounts';
 import { createRouter, env, type AppContext } from '../lib/context';
 import { mailer } from '../lib/mail';
 import { errors, idParam, jsonBody, ok } from '../lib/openapi';
@@ -173,8 +178,7 @@ payments.openapi(
     path: '/api/v1/channels/{channelId}/payments/connect',
     tags: ['Payments'],
     summary: 'Start connecting Stripe',
-    description:
-      "Admin role. Returns Stripe's Connect page; the operator returns through the callback to Settings → Payments. A Channel with a connected account must disconnect it first.",
+    description: `Admin role. Returns Stripe's Connect page; the operator returns through the callback to Settings → Payments. A Channel with a connected account must disconnect it first. ${PAYMENT_STEP_UP}`,
     request: { params: channelParam },
     responses: {
       200: ok(ConnectUrlSchema, 'Where to send the operator'),
@@ -188,6 +192,7 @@ payments.openapi(
   async (c) => {
     const { channelId } = c.req.valid('param');
     const access = await requireChannel(c, channelId, 'admin');
+    await requirePaymentStepUp(c, access.auth);
     const e = env(c);
     const stripe = requireStripe(e);
     const existing = await readAccount(e.DB, channelId);
@@ -338,6 +343,12 @@ payments.openapi(
         livemode,
       },
     );
+    await noticePaymentAccount(
+      c,
+      { workspaceId: access.workspaceId, channelId, auth: session },
+      'connected',
+      `Stripe account ${accountId}`,
+    );
     return c.redirect(settingsUrl(e, channelId, { connected: '1' }), 302);
   },
 );
@@ -391,8 +402,7 @@ payments.openapi(
     path: '/api/v1/channels/{channelId}/payments/disconnect',
     tags: ['Payments'],
     summary: 'Disconnect Stripe',
-    description:
-      'Admin role. Removes the platform from the Stripe account. Existing Member subscriptions keep their rows; Stripe stops sending their events, so new purchases are no longer possible.',
+    description: `Admin role. Removes the platform from the Stripe account. Existing Member subscriptions keep their rows; Stripe stops sending their events, so new purchases are no longer possible. ${PAYMENT_STEP_UP}`,
     request: { params: channelParam },
     responses: {
       200: ok(PaymentsStatusSchema, 'Disconnected'),
@@ -402,6 +412,7 @@ payments.openapi(
   async (c) => {
     const { channelId } = c.req.valid('param');
     const access = await requireChannel(c, channelId, 'admin');
+    await requirePaymentStepUp(c, access.auth);
     const e = env(c);
     const row = await readAccount(e.DB, channelId);
     if (!row) throw new ApiError('not_found', 'No Stripe account is connected.');
@@ -431,6 +442,12 @@ payments.openapi(
     await audit(c, access, 'payments.disconnected', 'channel', channelId, {
       stripeAccountId: row.stripe_account_id,
     });
+    await noticePaymentAccount(
+      c,
+      access,
+      'disconnected',
+      `Stripe account ${row.stripe_account_id}`,
+    );
     return c.json({ data: await statusOf(c, channelId, access.workspaceId) }, 200);
   },
 );
@@ -479,8 +496,7 @@ payments.openapi(
     path: '/api/v1/channels/{channelId}/payments/stripe-key',
     tags: ['Payments'],
     summary: 'Connect Stripe with a restricted key',
-    description:
-      'Owner role, flag stripe_own_key. Takes a restricted key (rk_…) only. Swarm checks it, creates a webhook endpoint for this publication and stores the key and the signing secret encrypted. The key is never returned. A new key for the same Stripe account replaces the old one.',
+    description: `Owner role, flag stripe_own_key. Takes a restricted key (rk_…) only. Swarm checks it, creates a webhook endpoint for this publication and stores the key and the signing secret encrypted. The key is never returned. A new key for the same Stripe account replaces the old one. ${PAYMENT_STEP_UP}`,
     request: { params: channelParam, body: jsonBody(ConnectStripeKeySchema) },
     responses: {
       200: ok(PaymentsStatusSchema, 'Connected'),
@@ -495,6 +511,7 @@ payments.openapi(
     if (!(await flagOn(c, 'stripe_own_key', { workspaceId: access.workspaceId, channelId }))) {
       throw new ApiError('feature_disabled', 'Connecting with a key is not turned on here.');
     }
+    await requirePaymentStepUp(c, access.auth);
     const refuse = (message: string) => {
       throw new ApiError('invalid_input', message, [{ path: 'apiKey', message }]);
     };
@@ -621,6 +638,7 @@ payments.openapi(
       stripeAccountId: accountId,
       keyLast4: apiKey.slice(-4),
     });
+    await noticePaymentAccount(c, access, 'connected', `Stripe account ${accountId}`);
     return c.json({ data: await statusOf(c, channelId, access.workspaceId) }, 200);
   },
 );

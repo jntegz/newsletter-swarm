@@ -5,50 +5,63 @@
  */
 import { ipPrefix } from '@swarm/db';
 import { classifyClick, classifyOpen, uaFamily, type RequestSignals } from './classify';
+import { mayBeUnrecorded } from './codes';
 import { first, newIdFor } from './db';
-import { mayRecord } from './tracking-choices';
+import { recordableSql } from './tracking-choices';
 
 export interface TrackSignals extends RequestSignals {
   ip: string | null;
 }
 
-/** Looks up a click target. Null when the delivery and link don't belong to the same Broadcast. */
-export async function linkFor(
-  db: D1Database,
-  deliveryId: string,
-  linkTargetId: string,
-): Promise<{ url: string; broadcastId: string; sentAt: number; channelId: string } | null> {
-  return first<{ url: string; broadcastId: string; sentAt: number; channelId: string }>(
-    db,
-    `SELECT l.url, d.broadcast_id AS broadcastId, d.sent_at AS sentAt, d.channel_id AS channelId
-       FROM deliveries d JOIN link_targets l ON l.broadcast_id = d.broadcast_id
-      WHERE d.id = ?1 AND l.id = ?2`,
-    deliveryId,
-    linkTargetId,
-  );
+export interface FollowedLink {
+  url: string;
+  /** Null: the send worker hasn't recorded this Delivery yet, so there is nothing to count on. */
+  delivery: { broadcastId: string; sentAt: number } | null;
 }
 
 /**
- * Whether a tracked link may be followed on `host`. A publication's verified link domain only
+ * Where a tracked link followed on `host` leads. Null when the Delivery and the link don't belong
+ * to the same Broadcast, or the host doesn't serve it: a publication's verified link domain only
  * serves its own Deliveries, so one workspace's token can't make another publication's branded
  * domain redirect to a site it chose. Any other host (the install's shared link host) serves
- * every Delivery, as before.
+ * every Delivery.
+ *
+ * Someone can follow a link before their Delivery is recorded. The token is signed, so its link id
+ * is enough to send them where they were going.
  */
-export async function linkHostServes(
+export async function followLink(
   db: D1Database,
+  token: { deliveryId: string; linkTargetId: string },
   host: string,
-  channelId: string,
-): Promise<boolean> {
+  now = Date.now(),
+): Promise<FollowedLink | null> {
   const name = host.toLowerCase().split(':')[0] ?? '';
-  const row = await first<{ claimed: number; own: number }>(
+  const verified = `SELECT 1 FROM sending_domains WHERE domain = ?3 AND kind = 'link' AND status = 'verified'`;
+  const served = (channel: string) =>
+    `(NOT EXISTS (${verified}) OR EXISTS (${verified} AND channel_id = ${channel}))`;
+  const link = await first<{ url: string; broadcastId: string; sentAt: number }>(
     db,
-    `SELECT EXISTS (SELECT 1 FROM sending_domains WHERE domain = ?1 AND kind = 'link' AND status = 'verified') AS claimed,
-            EXISTS (SELECT 1 FROM sending_domains WHERE domain = ?1 AND kind = 'link' AND status = 'verified'
-                     AND channel_id = ?2) AS own`,
+    `SELECT l.url, d.broadcast_id AS broadcastId, d.sent_at AS sentAt
+       FROM deliveries d JOIN link_targets l ON l.broadcast_id = d.broadcast_id
+      WHERE d.id = ?1 AND l.id = ?2 AND ${served('d.channel_id')}`,
+    token.deliveryId,
+    token.linkTargetId,
     name,
-    channelId,
   );
-  return !row?.claimed || row.own === 1;
+  if (link) {
+    return { url: link.url, delivery: { broadcastId: link.broadcastId, sentAt: link.sentAt } };
+  }
+  if (!mayBeUnrecorded(token.deliveryId, now)) return null;
+  const early = await first<{ url: string }>(
+    db,
+    `SELECT l.url FROM link_targets l JOIN broadcasts b ON b.id = l.broadcast_id
+      WHERE l.id = ?2 AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id = ?1)
+        AND ${served('b.channel_id')}`,
+    token.deliveryId,
+    token.linkTargetId,
+    name,
+  );
+  return early && { url: early.url, delivery: null };
 }
 
 /**
@@ -64,8 +77,9 @@ export const MAX_OPEN_ROWS_PER_DELIVERY = 20;
  * Records a click. The classification's "another click on this Delivery in the last second" rule
  * is decided inside the insert, so concurrent hits can't all pass it, and the human flags and the
  * Flow event follow the stored row. A Delivery and link produce at most one link_clicked event, so
- * replaying a link can't wake a Flow wait again or inflate engagement. Returns the stored
- * classification, or null when nothing was stored.
+ * replaying a link can't wake a Flow wait again or inflate engagement. Whether the click may be
+ * recorded at all is part of the insert too, so all of it is one trip to the database. Returns the
+ * stored classification, or null when nothing was stored.
  */
 export async function recordClick(
   db: D1Database,
@@ -73,7 +87,6 @@ export async function recordClick(
   signals: TrackSignals,
   now = Date.now(),
 ): Promise<string | null> {
-  if (!(await mayRecord(db, target.deliveryId, 'click'))) return null;
   // Everything except the rate rule, which the insert applies against the stored clicks.
   const candidate = classifyClick(signals, {
     sentAt: target.sentAt,
@@ -84,7 +97,7 @@ export async function recordClick(
   // Whether the row just inserted (its id is bound as `param`) is a human click.
   const storedHuman = (param: string) =>
     `EXISTS (SELECT 1 FROM clicks WHERE id = ${param} AND classification = 'human')`;
-  await db.batch([
+  const results = await db.batch<{ classification: string }>([
     db
       .prepare(
         `INSERT INTO clicks (id, delivery_id, broadcast_id, link_target_id, classification, ua_family, ip_prefix, asn, created_at)
@@ -93,7 +106,8 @@ export async function recordClick(
                        SELECT 1 FROM clicks WHERE delivery_id = ?2 AND created_at > ?9 - 1000)
                      THEN 'scanner' ELSE ?5 END,
                 ?6, ?7, ?8, ?9
-          WHERE (SELECT count(*) FROM clicks WHERE delivery_id = ?2 AND link_target_id = ?4) < ?10`,
+          WHERE ${recordableSql('click', '?2')}
+            AND (SELECT count(*) FROM clicks WHERE delivery_id = ?2 AND link_target_id = ?4) < ?10`,
       )
       .bind(
         id,
@@ -128,34 +142,29 @@ export async function recordClick(
                 human_clicked_at = CASE WHEN ${storedHuman('?2')} THEN coalesce(human_clicked_at, ?1) ELSE human_clicked_at END,
                 human_opened_at = CASE WHEN ${storedHuman('?2')} THEN coalesce(human_opened_at, ?1) ELSE human_opened_at END,
                 opened_at = CASE WHEN ${storedHuman('?2')} THEN coalesce(opened_at, ?1) ELSE opened_at END
-          WHERE id = ?3`,
+          WHERE id = ?3 AND EXISTS (SELECT 1 FROM clicks WHERE id = ?2)
+            AND (clicked_at IS NULL OR (human_clicked_at IS NULL AND ${storedHuman('?2')}))`,
       )
       // A human click implies the message was opened, even when images were blocked.
       .bind(now, id, target.deliveryId),
+    db.prepare('SELECT classification FROM clicks WHERE id = ?1').bind(id),
   ]);
-  const stored = await first<{ classification: string }>(
-    db,
-    'SELECT classification FROM clicks WHERE id = ?1',
-    id,
-  );
-  return stored?.classification ?? null;
+  return results.at(-1)?.results[0]?.classification ?? null;
 }
 
+/**
+ * Records an open. Like recordClick, whether it may be recorded is decided inside the statements.
+ * Returns the classification, or null when nothing may be recorded for this Delivery.
+ */
 export async function recordOpen(
   db: D1Database,
   deliveryId: string,
   signals: TrackSignals,
   now = Date.now(),
 ): Promise<string | null> {
-  const delivery = await first<{ broadcast_id: string }>(
-    db,
-    'SELECT broadcast_id FROM deliveries WHERE id = ?1',
-    deliveryId,
-  );
-  if (!delivery || !(await mayRecord(db, deliveryId, 'open'))) return null;
   const classification = classifyOpen(signals);
   const human = classification === 'human';
-  await db.batch([
+  const results = await db.batch<{ recordable: number }>([
     // email_opened (Phase 6) wakes Flow waits: the first human open of a Flow email only. It runs
     // before the Delivery update below, which sets human_opened_at.
     ...(human
@@ -166,7 +175,7 @@ export async function recordOpen(
                SELECT d.channel_id, d.member_id, 'email_opened',
                       json_object('dispatchId', b.dispatch_id, 'broadcastId', b.id), ?2
                  FROM deliveries d JOIN broadcasts b ON b.id = d.broadcast_id AND b.kind = 'flow'
-                WHERE d.id = ?1 AND d.member_id IS NOT NULL AND d.human_opened_at IS NULL`,
+                WHERE d.id = ?1 AND d.human_opened_at IS NULL AND ${recordableSql('open', '?1')}`,
             )
             .bind(deliveryId, now),
         ]
@@ -175,13 +184,14 @@ export async function recordOpen(
     db
       .prepare(
         `INSERT INTO opens (id, delivery_id, broadcast_id, classification, ua_family, ip_prefix, asn, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-          WHERE (SELECT count(*) FROM opens WHERE delivery_id = ?2) < ?9`,
+         SELECT ?1, d.id, d.broadcast_id, ?3, ?4, ?5, ?6, ?7
+           FROM deliveries d
+          WHERE d.id = ?2 AND ${recordableSql('open', '?2')}
+            AND (SELECT count(*) FROM opens WHERE delivery_id = ?2) < ?8`,
       )
       .bind(
         newIdFor('open', now),
         deliveryId,
-        delivery.broadcast_id,
         classification,
         uaFamily(signals.userAgent),
         ipPrefix(signals.ip),
@@ -193,9 +203,11 @@ export async function recordOpen(
       .prepare(
         `UPDATE deliveries SET opened_at = coalesce(opened_at, ?1),
                 human_opened_at = CASE WHEN ?2 THEN coalesce(human_opened_at, ?1) ELSE human_opened_at END
-          WHERE id = ?3`,
+          WHERE id = ?3 AND (opened_at IS NULL OR (?2 AND human_opened_at IS NULL))
+            AND ${recordableSql('open', '?3')}`,
       )
       .bind(now, human ? 1 : 0, deliveryId),
+    db.prepare(`SELECT ${recordableSql('open', '?1')} AS recordable`).bind(deliveryId),
   ]);
-  return classification;
+  return results.at(-1)?.results[0]?.recordable ? classification : null;
 }

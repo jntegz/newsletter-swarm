@@ -12,7 +12,7 @@ import {
   newId,
 } from '@swarm/domain';
 import type { OutgoingMail } from '@swarm/mail';
-import { ApiError } from '@swarm/runtime';
+import { ApiError, callerNetwork } from '@swarm/runtime';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { requireAuth, requireSignedIn } from '../lib/access';
 import { clientIp, createRouter, env, type AppContext } from '../lib/context';
@@ -121,7 +121,10 @@ auth.openapi(
     const { email, turnstileToken, returnTo } = c.req.valid('json');
     const ip = clientIp(c);
 
-    const { success } = await e.QUICKPASS_LIMITER.limit({ key: `quickpass:${ip ?? 'unknown'}` });
+    // An IPv6 connection is given a whole /64, so that is one caller.
+    const { success } = await e.QUICKPASS_LIMITER.limit({
+      key: `quickpass:${callerNetwork(ip ?? 'unknown')}`,
+    });
     if (!success)
       throw new ApiError('rate_limited', 'Too many requests. Wait a minute and try again.');
 

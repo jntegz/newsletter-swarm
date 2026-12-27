@@ -1,6 +1,6 @@
 /** Helpers shared by the Site Studio routes: flags, plan limits, the site origin and audit. */
 import { first, type ChannelAccess } from '@swarm/db';
-import { D1FlagStore, FlagService, type FlagKey } from '@swarm/flags';
+import { cachedFlags, type FlagKey } from '@swarm/flags';
 import { channelSiteOrigin, type SiteOriginConfig } from '@swarm/engine';
 import { ApiError } from '@swarm/runtime';
 import { appendAudit } from './audit';
@@ -14,7 +14,7 @@ export async function flagEnabled(
   key: FlagKey,
 ): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled(key, {
+  return cachedFlags(e).enabled(key, {
     workspaceId: access.workspaceId,
     channelId: access.channelId,
   });

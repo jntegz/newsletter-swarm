@@ -35,6 +35,33 @@ export class MailProviderError extends Error {
   }
 }
 
+/**
+ * How long one request to a mail service may take, its answer included. A request without a limit
+ * can outlast the claim on a batch (CLAIM_TIMEOUT_MS in the engine), and another worker then mails
+ * the same people.
+ */
+const PROVIDER_TIMEOUT_MS = 30_000;
+
+/**
+ * One request to a mail service, with its whole answer read. No answer in time is a retryable
+ * MailProviderError: it doesn't say whether the email went out.
+ */
+export async function askProvider(
+  fetcher: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = PROVIDER_TIMEOUT_MS,
+): Promise<{ res: Response; text: string }> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const res = await fetcher(url, { ...init, signal });
+    return { res, text: await res.text() };
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    throw new MailProviderError(504, 'timeout', 'The email service did not answer in time');
+  }
+}
+
 /** Retry-After as seconds: delta-seconds or an HTTP date; null when absent or unreadable. */
 export function retryAfterSeconds(value: string | null, now = Date.now()): number | null {
   if (!value) return null;

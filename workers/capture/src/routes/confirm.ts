@@ -17,7 +17,7 @@ import {
 } from '@swarm/engine';
 import { createLogger } from '@swarm/runtime';
 import type { Hono } from 'hono';
-import { audienceDeps, clientIp, env, later, refreshCirclesOf, type AppEnv } from '../context';
+import { audienceDeps, callerKey, env, later, refreshCirclesOf, type AppEnv } from '../context';
 import { originOf } from '../env';
 import { evidenceLinks } from '../vault';
 import { rateLimit } from '../guard';
@@ -61,7 +61,7 @@ export function confirmRoutes(app: Hono<AppEnv>): void {
     const e = env(c);
     const read = await readConfirmToken(linksFor(e), c.req.param('token'));
     if (!read.ok) return read.reason === 'expired' ? expiredLink(EXPIRED) : brokenLink();
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const result = await confirmRequest(
       e.DB,

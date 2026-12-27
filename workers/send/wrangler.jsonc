@@ -40,7 +40,6 @@
       "migrations_dir": "../../migrations",
     },
   ],
-  "kv_namespaces": [{ "binding": "CACHE", "id": "local" }],
   "r2_buckets": [{ "binding": "DEV_MAILBOX", "bucket_name": "swarm-dev-mailbox" }],
   "durable_objects": {
     "bindings": [
@@ -96,7 +95,6 @@
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "unprovisioned" }],
       "durable_objects": {
         "bindings": [
           {
@@ -155,7 +153,6 @@
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "unprovisioned" }],
       "durable_objects": {
         "bindings": [
           { "name": "SEND_MONITOR", "class_name": "SendMonitor", "script_name": "swarm-realtime" },

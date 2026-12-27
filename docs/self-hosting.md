@@ -124,14 +124,14 @@ After that, sign in with your email address as usual: Swarm emails you a sign-in
 
 Both send every kind of Swarm mail: posts, automations, sign-in and signup confirmations. Bounces and spam complaints come back to Swarm either way and suppress the address.
 
-|                     | Resend                                                              | Amazon SES                                                                                          |
-| ------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Getting started     | Fastest: one API key, and the domain often verifies within minutes. | Needs an AWS account. New accounts start in the sandbox.                                            |
-| Free use            | The free plan allows 100 emails a day and 3,000 a month.            | You pay per email, apart from any AWS free allowance.                                               |
-| At volume           | Paid plans by monthly volume.                                       | The cheapest option once you send a lot.                                                            |
-| Speed               | 2 requests a second per team by default; set it as a sending limit. | Up to your SES sending rate; set it as a sending limit.                                             |
-| Before you can send | Nothing beyond the verified domain.                                 | Production access. In the sandbox, SES delivers only to verified addresses, up to 200 emails a day. |
-| Dedicated sending   | Not available.                                                      | Available: configuration sets and dedicated IPs per publication, under Sending & delivery.          |
+|                     | Resend                                                               | Amazon SES                                                                                          |
+| ------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Getting started     | Fastest: one API key, and the domain often verifies within minutes.  | Needs an AWS account. New accounts start in the sandbox.                                            |
+| Free use            | The free plan allows 100 emails a day and 3,000 a month.             | You pay per email, apart from any AWS free allowance.                                               |
+| At volume           | Paid plans by monthly volume.                                        | The cheapest option once you send a lot.                                                            |
+| Speed               | 10 requests a second per team by default; set it as a sending limit. | Up to your SES sending rate; set it as a sending limit.                                             |
+| Before you can send | Nothing beyond the verified domain.                                  | Production access. In the sandbox, SES delivers only to verified addresses, up to 200 emails a day. |
+| Dedicated sending   | Not available.                                                       | Available: configuration sets and dedicated IPs per publication, under Sending & delivery.          |
 
 Things to know about each:
 
@@ -164,8 +164,8 @@ The hour, day and month are fixed windows: the count starts again at zero when t
 
 | Service    | Plan         | Filled in                                                         |
 | ---------- | ------------ | ----------------------------------------------------------------- |
-| Resend     | Free         | 2 a second, 100 a day, 3,000 a month                              |
-| Resend     | Paid         | 2 a second (ask Resend for a higher rate)                         |
+| Resend     | Free         | 10 a second, 100 a day, 3,000 a month                             |
+| Resend     | Paid         | 10 a second (ask Resend for a higher rate)                        |
 | Amazon SES | Sandbox      | 1 a second, 200 a day                                             |
 | Amazon SES | Your account | Your account's maximum send rate and 24-hour quota, read from SES |
 | Mailgun    | Free         | 100 a day                                                         |
@@ -253,7 +253,7 @@ Some settings go further than the switch. "Paid posts in search engines" also ne
   pnpm swarm feature copilot on
   ```
 
-**A change can take up to a minute** to reach everyone, because each worker keeps its copy of the settings for up to 60 seconds. Website pages can take up to six minutes, because a page that is already stored stays as it is for up to five minutes more. The dashboard and `feature list` show what is saved straight away.
+**A change can take up to 30 seconds** to reach everyone, because each running copy of a worker keeps the settings that long. Website pages can take up to six minutes, because a page that is already stored stays as it is for up to five minutes more. The dashboard and `feature list` show what is saved straight away.
 
 Your choices stay. Running `pnpm swarm` again or `pnpm swarm update` only fills in features that have no setting yet, such as a feature new in that version, which then starts on (or off, for those that start off). So after updating an install from before this existed, these features are on unless you turn them off. Turning a feature off is saved as off and an update never turns it back on.
 

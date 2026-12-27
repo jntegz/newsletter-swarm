@@ -383,7 +383,11 @@ export async function rollupFunnelOpens(db: D1Database, now: number = Date.now()
   return counted;
 }
 
-/** Form views for today and yesterday, replaced from capture_form_daily. */
+/**
+ * Form views for today and yesterday, replaced from capture_form_daily. This runs every minute, so
+ * it looks up each form's two days (CROSS JOIN keeps that order) instead of reading all of the
+ * history, and writes only a number that changed.
+ */
 export async function rollupFunnelFormViews(
   db: D1Database,
   now: number = Date.now(),
@@ -392,8 +396,13 @@ export async function rollupFunnelFormViews(
     .prepare(
       `INSERT INTO funnel_daily (channel_id, day, form_id, form_views)
        SELECT f.channel_id, d.day, d.form_id, d.views
-         FROM capture_form_daily d JOIN capture_forms f ON f.id = d.form_id
-        WHERE d.day IN (?1, ?2) AND d.views > 0
+         FROM capture_forms f CROSS JOIN capture_form_daily d
+        WHERE d.form_id = f.id AND d.day IN (?1, ?2) AND d.views > 0
+          AND NOT EXISTS (SELECT 1 FROM funnel_daily n
+                           WHERE n.channel_id = f.channel_id AND n.day = d.day AND n.source = ''
+                             AND n.utm_source = '' AND n.utm_medium = '' AND n.utm_campaign = ''
+                             AND n.form_id = d.form_id AND n.champion_id = ''
+                             AND n.form_views = d.views)
        ON CONFLICT (${KEY_COLUMNS}) DO UPDATE SET form_views = excluded.form_views`,
     )
     .bind(analyticsDay(now), analyticsDay(now - 86_400_000))

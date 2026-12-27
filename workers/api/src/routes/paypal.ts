@@ -39,6 +39,11 @@ import {
 import { flagOn } from '../lib/copilot';
 import { errors, idParam, jsonBody, ok } from '../lib/openapi';
 import { mailer } from '../lib/mail';
+import {
+  PAYMENT_STEP_UP,
+  noticePaymentAccount,
+  requirePaymentStepUp,
+} from '../lib/payment-accounts';
 import { audit, siteConfig } from '../lib/site';
 
 export const paypal = createRouter();
@@ -109,8 +114,7 @@ paypal.openapi(
     path: '/api/v1/channels/{channelId}/payments/paypal',
     tags: ['Payments'],
     summary: 'Connect PayPal',
-    description:
-      'Owner role, flag paypal_memberships. Checks the client ID and secret, creates a webhook for this publication and stores the secret encrypted. The secret is never returned.',
+    description: `Owner role, flag paypal_memberships. Checks the client ID and secret, creates a webhook for this publication and stores the secret encrypted. The secret is never returned. ${PAYMENT_STEP_UP}`,
     request: { params: channelParam, body: jsonBody(ConnectPayPalSchema) },
     responses: {
       200: ok(PayPalStatusSchema, 'Connected'),
@@ -125,6 +129,7 @@ paypal.openapi(
     if (!(await flagOn(c, 'paypal_memberships', { workspaceId: access.workspaceId, channelId }))) {
       throw new ApiError('feature_disabled', 'PayPal is not turned on here.');
     }
+    await requirePaymentStepUp(c, access.auth);
     if (await readPayPalAccount(e.DB, channelId)) {
       throw new ApiError('conflict', 'Disconnect the current PayPal account first.');
     }
@@ -167,6 +172,7 @@ paypal.openapi(
     );
     await refreshSitePages(e.DB, channelId);
     await audit(c, access, 'payments.paypal_connected', 'channel', channelId, { mode, clientId });
+    await noticePaymentAccount(c, access, 'connected', `PayPal app ${clientId}`);
     return c.json({ data: await statusOf(c, channelId, access.workspaceId) }, 200);
   },
 );
@@ -177,8 +183,7 @@ paypal.openapi(
     path: '/api/v1/channels/{channelId}/payments/paypal',
     tags: ['Payments'],
     summary: 'Disconnect PayPal',
-    description:
-      'Owner role. Deletes the webhook and forgets the secret. Existing subscriptions keep charging in PayPal until they are canceled there.',
+    description: `Owner role. Deletes the webhook and forgets the secret. Existing subscriptions keep charging in PayPal until they are canceled there. ${PAYMENT_STEP_UP}`,
     request: { params: channelParam },
     responses: {
       200: ok(PayPalStatusSchema, 'Disconnected'),
@@ -188,6 +193,7 @@ paypal.openapi(
   async (c) => {
     const { channelId } = c.req.valid('param');
     const access = await requireChannel(c, channelId, 'owner');
+    await requirePaymentStepUp(c, access.auth);
     const e = env(c);
     const row = await readPayPalAccount(e.DB, channelId);
     if (!row) throw new ApiError('not_found', 'PayPal isn’t connected.');
@@ -212,6 +218,7 @@ paypal.openapi(
     ]);
     await refreshSitePages(e.DB, channelId);
     await audit(c, access, 'payments.paypal_disconnected', 'channel', channelId, {});
+    await noticePaymentAccount(c, access, 'disconnected', `PayPal app ${row.client_id}`);
     return c.json({ data: await statusOf(c, channelId, access.workspaceId) }, 200);
   },
 );

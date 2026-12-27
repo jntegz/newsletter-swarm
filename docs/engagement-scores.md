@@ -27,7 +27,7 @@ It looks at posts that reached the person in the last 90 days with an open pixel
 
 A condition can test the score or the level, in segments, Smart Blocks and automation filters. Someone with no score matches no positive test: "score under 20" leaves them out, and "level is not Cold" includes them.
 
-A score counts for 7 days. If the daily pass stops, conditions stop matching rather than steering sends from old numbers. A segment that includes "Very engaged" would then reach nobody, which the send checks show before anything goes out.
+A score counts for 7 days. The daily pass saves a score when it changed, and one that stayed the same every 3 days or so, which is what `computedAt` in the API tells. If the daily pass stops, conditions stop matching rather than steering sends from old numbers. A segment that includes "Very engaged" would then reach nobody, which the send checks show before anything goes out.
 
 ## Privacy
 

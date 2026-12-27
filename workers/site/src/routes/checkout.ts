@@ -27,7 +27,7 @@
 //   and mails the claim link.
 // - Tips (flag pay_what_you_want): a one-time payment of any amount, no level.
 import { EmailSchema, goodPath, newId } from '@swarm/domain';
-import { first, run } from '@swarm/db';
+import { first, retryRead, run } from '@swarm/db';
 import {
   GIFT_CLAIM_WINDOW_MS,
   GIFT_MONTHS,
@@ -151,6 +151,27 @@ const notOpen = (c: SiteContext) =>
     409,
   );
 
+/**
+ * The address someone typed to buy with (or gave in the earlier steps of a signup): null when they
+ * gave none, or the page that refuses it. An address erased through the Privacy Center can't be
+ * used again in this workspace.
+ */
+async function buyerEmail(
+  c: SiteContext,
+  form: Record<string, unknown>,
+): Promise<string | null | Response> {
+  const given = (await joinAddress(c, form)) ?? field(form, 'email', 254);
+  if (!given) return null;
+  const parsed = EmailSchema.safeParse(given);
+  if (!parsed.success) return fail(c, 'Check your email', 'Enter a valid email address.');
+  const env = c.get('env');
+  const { workspaceId } = c.get('channel');
+  if (await isErasedAddress(env.DB, workspaceId, parsed.data, siteMarkers(env))) {
+    return fail(c, 'Check your email', 'This address can’t be used here. Enter another one.');
+  }
+  return parsed.data;
+}
+
 /** Whether a trial can be offered to this email: once per email per Channel. */
 async function trialAvailable(env: SiteEnv, channelId: string, email: string | null) {
   if (!email) return false;
@@ -226,10 +247,9 @@ export function checkoutRoutes(deps: PaymentDeps = {}): Hono<SiteBindings> {
       }
     }
     if (!email) {
-      const typed = ((await joinAddress(c, form)) ?? field(form, 'email', 254))
-        .trim()
-        .toLowerCase();
-      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(typed)) email = typed;
+      const typed = await buyerEmail(c, form);
+      if (typed instanceof Response) return typed;
+      email = typed;
     }
     const reference = newCheckoutReference();
     const urls = checkoutUrls(channel.origin, reference);
@@ -290,21 +310,18 @@ export function checkoutRoutes(deps: PaymentDeps = {}): Hono<SiteBindings> {
         memberId = member.id;
       }
     }
-    const given = email ? '' : ((await joinAddress(c, form)) ?? field(form, 'email', 254));
-    if (!email && given) {
-      const parsed = EmailSchema.safeParse(given);
-      if (!parsed.success) return fail(c, 'Check your email', 'Enter a valid email address.');
-      email = parsed.data;
-      // An address erased through the Privacy Center can't be used again in this workspace.
-      if (await isErasedAddress(env.DB, channel.workspaceId, email, siteMarkers(env))) {
-        return fail(c, 'Check your email', 'This address can’t be used here. Enter another one.');
-      }
-      const match = await first<{ id: string }>(
-        env.DB,
-        'SELECT id FROM members WHERE channel_id = ?1 AND email = ?2',
-        channel.id,
-        email,
-      );
+    if (!email) {
+      const typed = await buyerEmail(c, form);
+      if (typed instanceof Response) return typed;
+      email = typed;
+      const match = email
+        ? await first<{ id: string }>(
+            env.DB,
+            'SELECT id FROM members WHERE channel_id = ?1 AND email = ?2',
+            channel.id,
+            email,
+          )
+        : null;
       memberId = match?.id ?? null;
     }
 
@@ -517,6 +534,7 @@ export function checkoutRoutes(deps: PaymentDeps = {}): Hono<SiteBindings> {
     }
     const email = typed.success ? typed.data : null;
     const now = Date.now();
+    const newMemberId = newId('member', now);
     // Everything that depends on whether the address is a Member happens after the response.
     later(
       c,
@@ -524,23 +542,28 @@ export function checkoutRoutes(deps: PaymentDeps = {}): Hono<SiteBindings> {
         let memberId = reader.memberId;
         if (!memberId && email) {
           // The usual sign-up: a new address becomes a pending Member with a confirmation email.
-          const result = await subscribe(
-            {
-              db: env.DB,
-              mail: mailAdapter(env, env.PLATFORM_MAIL_DOMAIN),
-              links: linksFor(env),
-              captureOrigin: env.CAPTURE_ORIGIN.replace(/\/$/, ''),
-              platformMailDomain: env.PLATFORM_MAIL_DOMAIN,
-              // No profile fields are submitted; the vault's markers keep an erased address out.
-              fieldKeys: siteMarkers(env),
-            },
-            {
-              channelId: channel.id,
-              workspaceId: channel.workspaceId,
-              formId: null,
-              email,
-              doubleOptIn: true,
-            },
+          // Safe to run again with the same id and time, so a lost connection doesn't cost it.
+          const result = await retryRead(() =>
+            subscribe(
+              {
+                db: env.DB,
+                mail: mailAdapter(env, env.PLATFORM_MAIL_DOMAIN),
+                links: linksFor(env),
+                captureOrigin: env.CAPTURE_ORIGIN.replace(/\/$/, ''),
+                platformMailDomain: env.PLATFORM_MAIL_DOMAIN,
+                // No profile fields are submitted; the vault's markers keep an erased address out.
+                fieldKeys: siteMarkers(env),
+                now: () => now,
+              },
+              {
+                channelId: channel.id,
+                workspaceId: channel.workspaceId,
+                formId: null,
+                email,
+                memberId: newMemberId,
+                doubleOptIn: true,
+              },
+            ),
           );
           memberId = result.memberId;
         }

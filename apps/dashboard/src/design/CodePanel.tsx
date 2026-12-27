@@ -5,19 +5,11 @@ import type { Design, Problem, ThemeFiles } from '@swarm/site-themes';
 import { REFERENCE } from '@swarm/site-themes';
 import { Button, ErrorNotice, LoadingRows, TabPanel, Tabs } from '@swarm/ui/components';
 import { useQueryClient } from '@tanstack/react-query';
-import {
-  Suspense,
-  lazy,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-} from 'react';
+import { Suspense, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { designApi, designQuery } from '../api/design';
 import { MOD } from '../editor/shortcuts';
 import * as Icon from '../icons';
+import { lazyPage } from '../shell/lazyPage';
 import { useToast } from '../shell/toast';
 import type { CodeEditorHandle } from './CodeEditor';
 import { copyThemeFiles, filesOf, resetCode } from './draft';
@@ -40,7 +32,7 @@ import {
 import { renameSectionType } from './sections';
 import { useStudio } from './studio';
 
-const CodeEditor = lazy(() => import('./CodeEditor'));
+const CodeEditor = lazyPage(() => import('./CodeEditor'), 'default');
 
 export function CodePanel() {
   const { canAdmin } = useStudio();
@@ -69,7 +61,12 @@ function CodeWorkspace() {
   const own = design.files !== null;
   const files = useMemo(() => filesOf(design, themes) ?? {}, [design, themes]);
   const tree = fileTree(files);
-  const path = file && file in files ? file : 'theme.json' in files ? 'theme.json' : (Object.keys(files)[0] ?? null);
+  const path =
+    file && file in files
+      ? file
+      : 'theme.json' in files
+        ? 'theme.json'
+        : (Object.keys(files)[0] ?? null);
   const editor = useRef<CodeEditorHandle | null>(null);
   const [ready, setReady] = useState(false);
   const [tab, setTab] = useState<'problems' | 'reference'>('problems');
@@ -216,8 +213,8 @@ function CodeWorkspace() {
         <div className="grid grid-cols-[minmax(0,1fr)] gap-3 rounded-card border border-line bg-surface-alt p-4 sm:flex sm:items-center sm:justify-between">
           <p className="text-[13.5px] leading-[1.55]">
             <span className="font-semibold">Edit code</span> copies {themeName}’s files into this
-            design. From then on they’re yours: Swarm’s updates to {themeName} won’t reach them,
-            and Reset to {themeName} brings them back.
+            design. From then on they’re yours: Swarm’s updates to {themeName} won’t reach them, and
+            Reset to {themeName} brings them back.
           </p>
           <Button className="shrink-0" disabled={!canEdit || !builtIn} onClick={editCode}>
             <Icon.Code size={16} /> Edit code
@@ -257,7 +254,10 @@ function CodeWorkspace() {
                 changeFiles(
                   (f) => renameFile(f, path, to),
                   folder === 'sections'
-                    ? (d) => ({ ...d, sections: renameSectionType(d.sections, baseName(path), baseName(to)) })
+                    ? (d) => ({
+                        ...d,
+                        sections: renameSectionType(d.sections, baseName(path), baseName(to)),
+                      })
                     : undefined,
                 );
                 setFile(to);
@@ -311,7 +311,10 @@ function CodeWorkspace() {
         <Tabs
           label="Problems and placeholders"
           tabs={[
-            { id: 'problems', label: `Problems${allProblems.length ? ` (${allProblems.length})` : ''}` },
+            {
+              id: 'problems',
+              label: `Problems${allProblems.length ? ` (${allProblems.length})` : ''}`,
+            },
             { id: 'reference', label: 'Placeholders' },
           ]}
           value={tab}
@@ -321,7 +324,11 @@ function CodeWorkspace() {
           compact
           className="border-line"
         />
-        <TabPanel id={`${tabsId}-${tab}-panel`} labelledBy={`${tabsId}-${tab}`} className="pt-3 focus-visible:outline-none">
+        <TabPanel
+          id={`${tabsId}-${tab}-panel`}
+          labelledBy={`${tabsId}-${tab}`}
+          className="pt-3 focus-visible:outline-none"
+        >
           {tab === 'problems' ? (
             <ProblemList problems={allProblems} files={files} />
           ) : (
@@ -353,7 +360,8 @@ function FileTree({
   onOpen: (path: string) => void;
   onAdd: (folder: FileFolder, base: string) => void;
 }) {
-  const count = (path: string) => problems.filter((p) => p.file === path && p.severity === 'error').length;
+  const count = (path: string) =>
+    problems.filter((p) => p.file === path && p.severity === 'error').length;
   const item = (path: string, label: string) => {
     const errors = count(path);
     return (
@@ -363,7 +371,9 @@ function FileTree({
           onClick={() => onOpen(path)}
           aria-current={current === path ? 'true' : undefined}
           className={`flex min-h-8 w-full items-center justify-between gap-2 rounded-[6px] px-2 text-left font-mono text-[12.5px] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-purple ${
-            current === path ? 'bg-lavender font-semibold text-ink' : 'text-sub hover:bg-surface-alt hover:text-ink'
+            current === path
+              ? 'bg-lavender font-semibold text-ink'
+              : 'text-sub hover:bg-surface-alt hover:text-ink'
           }`}
         >
           <span className="truncate">{label}</span>
@@ -386,7 +396,9 @@ function FileTree({
           {tree[folder].length === 0 ? (
             <p className="px-2 text-[12.5px] text-sub">None yet</p>
           ) : (
-            <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">{tree[folder].map((p) => item(p, baseName(p)))}</ul>
+            <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
+              {tree[folder].map((p) => item(p, baseName(p)))}
+            </ul>
           )}
         </div>
       ))}
@@ -429,7 +441,12 @@ function AddFile({
 
   if (!open) {
     return (
-      <button ref={button} type="button" className="btn-ghost btn-sm w-fit" onClick={() => setOpen(true)}>
+      <button
+        ref={button}
+        type="button"
+        className="btn-ghost btn-sm w-fit"
+        onClick={() => setOpen(true)}
+      >
         <Icon.Plus size={16} /> Add file
       </button>
     );
@@ -448,7 +465,10 @@ function AddFile({
       }}
       className="grid grid-cols-[minmax(0,1fr)] gap-2 rounded-control border border-line p-2"
     >
-      <label className="grid grid-cols-[minmax(0,1fr)] gap-1 text-[13px] font-semibold" htmlFor={`${id}-kind`}>
+      <label
+        className="grid grid-cols-[minmax(0,1fr)] gap-1 text-[13px] font-semibold"
+        htmlFor={`${id}-kind`}
+      >
         Kind
         <select
           id={`${id}-kind`}
@@ -460,7 +480,10 @@ function AddFile({
           <option value="snippets">Snippet</option>
         </select>
       </label>
-      <label className="grid grid-cols-[minmax(0,1fr)] gap-1 text-[13px] font-semibold" htmlFor={`${id}-name`}>
+      <label
+        className="grid grid-cols-[minmax(0,1fr)] gap-1 text-[13px] font-semibold"
+        htmlFor={`${id}-name`}
+      >
         Name
         <input
           id={`${id}-name`}
@@ -476,7 +499,10 @@ function AddFile({
           onChange={(e) => setName(e.target.value)}
         />
       </label>
-      <p id={`${id}-hint`} className={`text-[12.5px] ${tried && problem ? 'font-semibold text-danger' : 'text-sub'}`}>
+      <p
+        id={`${id}-hint`}
+        className={`text-[12.5px] ${tried && problem ? 'font-semibold text-danger' : 'text-sub'}`}
+      >
         {tried && problem ? problem : base ? pathFor(folder, base) : 'Lower case, with - or _.'}
       </p>
       <div className="flex gap-1.5">
@@ -640,7 +666,13 @@ function ProblemList({ problems, files }: { problems: Problem[]; files: ThemeFil
   );
 }
 
-function Reference({ disabled, onInsert }: { disabled: boolean; onInsert: (text: string) => void }) {
+function Reference({
+  disabled,
+  onInsert,
+}: {
+  disabled: boolean;
+  onInsert: (text: string) => void;
+}) {
   const [query, setQuery] = useState('');
   const id = useId();
   const q = query.trim().toLowerCase();
@@ -674,7 +706,11 @@ function Reference({ disabled, onInsert }: { disabled: boolean; onInsert: (text:
       {groups.length === 0 && <p className="text-[13px] text-sub">Nothing matches “{query}”.</p>}
       <div className="grid max-h-[360px] gap-4 overflow-y-auto pr-1">
         {groups.map((group) => (
-          <section key={group.title} aria-label={group.title} className="grid grid-cols-[minmax(0,1fr)] gap-1">
+          <section
+            key={group.title}
+            aria-label={group.title}
+            className="grid grid-cols-[minmax(0,1fr)] gap-1"
+          >
             <h3 className="text-[13px] font-semibold text-sub">{group.title}</h3>
             <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
               {group.items.map((item) => (

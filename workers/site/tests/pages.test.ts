@@ -252,9 +252,7 @@ describe('home page', () => {
     const res = await get(`${fx.origin}/`);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/html');
-    expect(res.headers.get('cache-control')).toBe(
-      'public, s-maxage=300, stale-while-revalidate=86400',
-    );
+    expect(res.headers.get('cache-control')).toBe('public, max-age=0, s-maxage=300');
     expect(res.headers.get('x-swarm-cacheable')).toBeNull();
     expect(res.headers.get('x-swarm-cache')).toBe('miss');
     const html = await res.text();
@@ -456,6 +454,7 @@ describe('gated rendering by reader class', () => {
       seo: {},
       theme: {},
       aiBots: 'unset',
+      blockedBots: [],
       exposeGated: false,
       prevNextNav: true,
       cacheVersion: 1,
@@ -677,9 +676,7 @@ describe('author pages', () => {
     await seedAuthor(fx);
     const res = await get(`${fx.origin}/authors/ada`);
     expect(res.status).toBe(200);
-    expect(res.headers.get('cache-control')).toBe(
-      'public, s-maxage=300, stale-while-revalidate=86400',
-    );
+    expect(res.headers.get('cache-control')).toBe('public, max-age=0, s-maxage=300');
     const html = await res.text();
     expect(html).toContain('<h1>Ada Lovelace</h1>');
     expect(html).toContain('Writes &lt;about&gt; engines.');
@@ -724,6 +721,15 @@ describe('search', () => {
     }
     expect(statuses.slice(0, 10).every((s) => s === 200)).toBe(true);
     expect(statuses[10]).toBe(429);
+  });
+
+  it('counts the addresses of one IPv6 network as one client', async () => {
+    const fx = await seedSite();
+    const from = async (ip: string) =>
+      (await get(`${fx.origin}/search?q=word`, { headers: { 'cf-connecting-ip': ip } })).status;
+    for (let i = 1; i <= 10; i++) expect(await from(`2001:db8:5:1::${i}`)).toBe(200);
+    expect(await from('2001:db8:5:1:a:b:c:d')).toBe(429);
+    expect(await from('2001:db8:5:2::1')).toBe(200);
   });
 
   it('finds posts on the site and highlights matches', async () => {

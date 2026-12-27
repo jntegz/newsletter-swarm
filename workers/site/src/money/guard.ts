@@ -1,6 +1,7 @@
 // Checks shared by the payment posts (checkout, pledge, portal, gifts): same-site posts only, a
 // per-IP rate limit, and Turnstile.
 import { verifyTurnstileToken } from '@swarm/engine';
+import { callerNetwork } from '@swarm/runtime';
 import type { SiteContext } from '../context';
 import { readerPage } from '../readers/pages';
 import { crossSite } from '../routes/reader';
@@ -10,12 +11,12 @@ export { crossSite };
 const local = (c: SiteContext) =>
   c.get('env').ENVIRONMENT === 'development' || c.get('env').ENVIRONMENT === 'test';
 
-/** CHECKOUT_LIMITER: 10 posts a minute per client IP; fails closed outside development. */
+/** CHECKOUT_LIMITER: 10 posts a minute per client IP (an IPv6 /64 is one client); fails closed outside development. */
 export async function underPaymentLimit(c: SiteContext, kind: string): Promise<boolean> {
   const limiter = c.get('env').CHECKOUT_LIMITER;
   if (!limiter) return local(c);
-  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
-  const { success } = await limiter.limit({ key: `${kind}:${ip}` });
+  const caller = callerNetwork(c.req.header('cf-connecting-ip') ?? 'unknown');
+  const { success } = await limiter.limit({ key: `${kind}:${caller}` });
   return success;
 }
 

@@ -2,7 +2,7 @@
 // (re)sending a confirmation to a pending Member. Authors edit drafts; editors publish, delete and
 // resend confirmations; viewers read. The public side lives in the capture worker.
 import { createRoute, z } from '@hono/zod-openapi';
-import { all, first, toIso } from '@swarm/db';
+import { all, batch, first, toIso } from '@swarm/db';
 import {
   CaptureFormConfigSchema,
   consentHtmlProblem,
@@ -23,6 +23,8 @@ import {
   type SmartPromptPlacement,
 } from '@swarm/domain';
 import {
+  bumpCacheStatement,
+  bumpCacheVersion,
   embedSnippet,
   linksFor,
   mailAdapter,
@@ -360,6 +362,8 @@ captureForms.openapi(
       Date.now(),
       formId,
     );
+    // Where a published Smart Prompt shows isn't part of the draft: it changes on the site now.
+    if (input.placement) await bumpCacheVersion(e.DB, row.channel_id);
     await audit(c, access, 'capture_form.updated', formId, { fields: Object.keys(input) });
     return c.json({ data: toForm(updated as FormRow) }, 200);
   },
@@ -378,14 +382,18 @@ captureForms.openapi(
   }),
   async (c) => {
     const { formId } = c.req.valid('param');
-    const { access } = await requireForm(c, formId, 'editor');
+    const { row, access } = await requireForm(c, formId, 'editor');
+    const db = env(c).DB;
     const now = Date.now();
-    await env(c)
-      .DB.prepare(
-        `UPDATE capture_forms SET deleted_at = ?1, status = 'archived', updated_at = ?1 WHERE id = ?2`,
-      )
-      .bind(now, formId)
-      .run();
+    await batch(db, [
+      db
+        .prepare(
+          `UPDATE capture_forms SET deleted_at = ?1, status = 'archived', updated_at = ?1 WHERE id = ?2`,
+        )
+        .bind(now, formId),
+      // Site pages render the form, and sign-ups through a deleted one are refused.
+      bumpCacheStatement(db, row.channel_id, now),
+    ]);
     await audit(c, access, 'capture_form.deleted', formId);
     return c.body(null, 204);
   },

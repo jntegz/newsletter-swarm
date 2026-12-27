@@ -1,3 +1,4 @@
+import { all } from '@swarm/db';
 import { FLAG_KEYS, isFlagKey, type FlagKey } from './registry';
 
 export * from './platform';
@@ -57,38 +58,67 @@ export class FlagService {
   }
 }
 
-const CACHE_TTL_SECONDS = 60;
+/** How long a changed flag can take to reach a running Worker. */
+export const FLAG_CACHE_MS = 30_000;
 
-/** D1-backed store with a 60-second KV read-through cache. */
+/** Overrides kept in a Worker's own memory for FLAG_CACHE_MS. */
+export class FlagCache {
+  private readonly entries = new Map<string, { overrides: FlagOverride[]; until: number }>();
+
+  constructor(private readonly limit = 1000) {}
+
+  get(key: string, now = Date.now()): FlagOverride[] | null {
+    const entry = this.entries.get(key);
+    return entry && entry.until > now ? entry.overrides : null;
+  }
+
+  set(key: string, overrides: FlagOverride[], now = Date.now()): void {
+    if (this.entries.size >= this.limit) this.entries.clear();
+    this.entries.set(key, { overrides, until: now + FLAG_CACHE_MS });
+  }
+}
+
+const isolateCache = new FlagCache();
+
+/**
+ * Flags for a Worker's requests. Deployed Workers keep what they read for FLAG_CACHE_MS, each in
+ * its own memory; in development and tests every read is fresh, so a switch applies at once.
+ */
+export function cachedFlags(env: { DB: D1Database; ENVIRONMENT: string }): FlagService {
+  const deployed = env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'test';
+  return new FlagService(new D1FlagStore(env.DB, deployed ? isolateCache : undefined));
+}
+
+/** D1-backed store, reading through `cache` when it has one. */
 export class D1FlagStore implements FlagStore {
   constructor(
     private readonly db: D1Database,
-    private readonly cache?: KVNamespace,
+    private readonly cache?: FlagCache,
   ) {}
 
   async load(context: FlagContext): Promise<FlagOverride[]> {
-    const cacheKey = `flags:v1:${context.workspaceId ?? '-'}:${context.channelId ?? '-'}`;
-    if (this.cache) {
-      const cached = await this.cache.get<FlagOverride[]>(cacheKey, 'json');
-      if (cached) return cached;
-    }
+    const cacheKey = `${context.workspaceId ?? '-'}:${context.channelId ?? '-'}`;
+    const cached = this.cache?.get(cacheKey);
+    if (cached) return cached;
 
-    const { results } = await this.db
-      .prepare(
-        `SELECT key, scope, scope_id AS scopeId, enabled FROM feature_flags
-         WHERE scope = 'platform'
-            OR (scope = 'workspace' AND scope_id = ?1)
-            OR (scope = 'channel' AND scope_id = ?2)`,
-      )
-      .bind(context.workspaceId ?? null, context.channelId ?? null)
-      .all<{ key: string; scope: FlagScopeKind; scopeId: string | null; enabled: number }>();
+    // Nearly every page and API call starts here, so a moment of D1 failure gets another try.
+    const rows = await all<{
+      key: string;
+      scope: FlagScopeKind;
+      scopeId: string | null;
+      enabled: number;
+    }>(
+      this.db,
+      `SELECT key, scope, scope_id AS scopeId, enabled FROM feature_flags
+       WHERE scope = 'platform'
+          OR (scope = 'workspace' AND scope_id = ?1)
+          OR (scope = 'channel' AND scope_id = ?2)`,
+      context.workspaceId ?? null,
+      context.channelId ?? null,
+    );
 
-    const overrides = results.map((row) => ({ ...row, enabled: row.enabled === 1 }));
-    if (this.cache) {
-      await this.cache.put(cacheKey, JSON.stringify(overrides), {
-        expirationTtl: CACHE_TTL_SECONDS,
-      });
-    }
+    const overrides = rows.map((row) => ({ ...row, enabled: row.enabled === 1 }));
+    this.cache?.set(cacheKey, overrides);
     return overrides;
   }
 }

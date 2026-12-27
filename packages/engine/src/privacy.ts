@@ -66,6 +66,7 @@ import { channelAdminEmails, sendOperatorNotice } from './flows-notify';
 import type { LinkSigner, LinkVerifier } from './links';
 import { toFieldDef, type FieldRow } from './members';
 import { platformEventStatement } from './platform-events';
+import { classifySendError } from './pipeline';
 import { resolveSender } from './start';
 import { webhookErasureStatements } from './webhooks';
 
@@ -2861,8 +2862,11 @@ export interface OutcomeNoticeDeps extends PrivacyDeps {
  *   reached `failed` get one email at the requesting address. It says, in general terms only, that
  *   the request was declined or could not be completed yet and what the person can do; never why,
  *   never anything held, never the operator's note. A rejected request's address is then cleared.
+ *   When the provider can't send at the moment, the request is put back for the next run.
  * - Every DSR_FAILED_REMINDER_DAYS while a request stays `failed`, the workspace's owners and
  *   admins get a notice with a link to the Privacy Center.
+ *
+ * One email that can't be sent doesn't hold up the others; the errors are thrown together at the end.
  */
 export async function sendRequestOutcomeNotices(
   deps: OutcomeNoticeDeps,
@@ -2870,6 +2874,7 @@ export async function sendRequestOutcomeNotices(
 ): Promise<{ people: number; admins: number }> {
   const { db } = deps;
   const result = { people: 0, admins: 0 };
+  const errors: unknown[] = [];
   const due = await all<{
     id: string;
     workspace_id: string;
@@ -2920,17 +2925,26 @@ export async function sendRequestOutcomeNotices(
         paragraphs,
         footnote: 'If you did not make this request, you can ignore this email.',
       });
-      await deps.mail.send({
-        category: 'privacy_outcome',
-        from,
-        to: email,
-        replyTo: replyTo ?? from.address,
-        subject: `Your data request to ${name}`,
-        html: body.html,
-        text: body.text,
-        tags: { workspace: row.workspace_id },
-      });
-      result.people += 1;
+      try {
+        await deps.mail.send({
+          category: 'privacy_outcome',
+          from,
+          to: email,
+          replyTo: replyTo ?? from.address,
+          subject: `Your data request to ${name}`,
+          html: body.html,
+          text: body.text,
+          tags: { workspace: row.workspace_id },
+        });
+        result.people += 1;
+      } catch (error) {
+        errors.push(error);
+        // Refused for good (a bad address, say): there is nobody to tell. Anything else passes.
+        if (classifySendError(error).kind !== 'failed') {
+          await run(db, 'UPDATE dsr_requests SET outcome_noticed_at = NULL WHERE id = ?1', row.id);
+          continue;
+        }
+      }
     }
     // A rejected request needs its address no longer; a failed one keeps it for a retry.
     if (row.status === 'rejected') {
@@ -2966,7 +2980,7 @@ export async function sendRequestOutcomeNotices(
             row.workspace_id,
           )
         ).map((r) => r.email);
-    result.admins += await sendOperatorNotice(deps.notices, {
+    const notice = {
       to,
       subject: 'A data request failed and needs you',
       lines: [
@@ -2976,7 +2990,19 @@ export async function sendRequestOutcomeNotices(
       ],
       category: 'privacy_failed',
       tags: { workspace: row.workspace_id },
-    });
+    };
+    // Not put back: some of them may have been told, and the next reminder is days away at most.
+    try {
+      result.admins += await sendOperatorNotice(deps.notices, notice);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) {
+    throw new AggregateError(
+      errors,
+      `request outcome notices not sent: ${errors.map((e) => (e as Error)?.message ?? String(e)).join('; ')}`,
+    );
   }
   return result;
 }

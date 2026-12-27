@@ -1,7 +1,7 @@
 // Broadcast pipeline: queue consumers (snapshot, fan-out, batches) and the minute cron
 // (scheduled Dispatches, the stuck-Broadcast reaper and resuming paused sends, sending-domain
 // verification, dedicated IP provisioning and warm-up).
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import {
   linksFor,
   RetryLater,
@@ -138,7 +138,7 @@ async function unschedule(
  */
 export async function startDue(env: SendEnv, now = Date.now()): Promise<string[]> {
   const ctx = pipelineContext(env);
-  const flags = new FlagService(new D1FlagStore(env.DB, env.CACHE));
+  const flags = cachedFlags(env);
   const started: string[] = [];
   for (const dispatch of await dueDispatches(env.DB, now)) {
     const channel = await env.DB.prepare('SELECT workspace_id FROM channels WHERE id = ?1')

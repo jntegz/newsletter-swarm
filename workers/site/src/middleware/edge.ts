@@ -12,15 +12,20 @@
 //      Champion's referral code added to subscribe forms (edge/referral.ts) and the page view's
 //      source added to Link Hub links (edge/hub.ts);
 //   6. browser cache headers, and a page view for analytics after the response (also on hits).
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { sha256Hex } from '@swarm/db';
+import { cachedFlags } from '@swarm/flags';
 import type { MiddlewareHandler } from 'hono';
 import type { SiteBindings, SiteContext } from '../context';
 import { countryOf, isBotRequest, isPagePath, recordPageView } from '../edge/analytics';
 import { botPolicy, isBlocked } from '../edge/bots';
 import {
   CACHEABLE_HEADER,
+  EDGE_TTL_HEADER,
   cacheQuery,
+  checkedCopy,
+  drawnWith,
   edgeCacheKey,
+  featuresDue,
   fromCache,
   isCacheLookupPath,
   isCacheable,
@@ -29,11 +34,12 @@ import {
 } from '../edge/cache';
 import { SEARCH_BOT_CATEGORIES, isVerifiedSearchCrawler, type DnsFetch } from '../edge/crawler';
 import { carryHubSource } from '../edge/hub';
-import { findRedirect } from '../edge/redirects';
+import { redirectFor } from '../edge/redirects';
 import { carryReferral } from '../edge/referral';
 import { assignVariants, isTestedPath, type Random } from '../edge/variants';
 import { later } from '../readers/later';
-import { hasPromptCookie } from '../render/prompts';
+import { siteFlags } from '../render/data';
+import { hasActiveDismissal } from '../render/prompts';
 import { loadReaderSession, refreshReaderCookie } from '../readers/session';
 
 export interface EdgeDeps {
@@ -68,7 +74,7 @@ async function verifiedCrawler(c: SiteContext, deps: EdgeDeps): Promise<boolean>
     return false;
   }
   const env = c.get('env');
-  const flags = new FlagService(new D1FlagStore(env.DB, env.CACHE));
+  const flags = cachedFlags(env);
   const on = await flags.enabled('gated_seo_exposure', {
     workspaceId: channel.workspaceId,
     channelId: channel.id,
@@ -138,18 +144,17 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
   const cacheOf = deps.cache ?? (() => caches.default);
 
   return async (c, next) => {
-    const env = c.get('env');
     const channel = c.get('channel');
     const url = new URL(c.req.url);
     const method = c.req.method;
 
     // 1. Redirects.
-    const redirect = await findRedirect(env, channel, method, url);
+    const redirect = redirectFor(c.get('redirect'), method, url);
     if (redirect) return c.redirect(redirect.location, redirect.status);
 
     // 2. Bot Rules.
     if (url.pathname !== '/robots.txt' && channel.settings.aiBots !== 'unset') {
-      const policy = await botPolicy(env, channel);
+      const policy = botPolicy(channel);
       if (isBlocked(policy, c.req.header('user-agent'), cfOf(c)?.verifiedBotCategory)) {
         return c.text(BLOCKED_TEXT, 403, {
           'cache-control': 'no-store',
@@ -173,10 +178,11 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
       c.set('variants', assignVariants(channel.settings.designTests, deps.random));
     }
     const readerClass = cacheClassOf(c);
-    // Smart Prompt dismissals change what a page shows, so those requests skip the cache.
+    // A Smart Prompt dismissal changes what a page shows while it lasts, so those requests skip
+    // the cache.
     const query = cacheQuery(url.searchParams);
     const lookup =
-      method === 'GET' && query.lookup && isCacheLookupPath(url.pathname) && !hasPromptCookie(c);
+      method === 'GET' && query.lookup && isCacheLookupPath(url.pathname) && !hasActiveDismissal(c);
     const key = edgeCacheKey({
       host: url.host,
       channelId: channel.id,
@@ -186,7 +192,11 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
       cacheVersion: channel.settings.cacheVersion,
       variants: c.get('variants'),
     });
-    const cached = lookup ? await cacheOf().match(key) : undefined;
+    let cached = lookup ? await cacheOf().match(key) : undefined;
+    if (cached && featuresDue(cached, Date.now())) {
+      if (drawnWith(cached, await featuresOf(c))) later(c, keepChecked(cacheOf(), key));
+      else cached = undefined;
+    }
 
     let res: Response;
     if (cached) {
@@ -203,11 +213,16 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
       res = c.res;
       const cacheable = isCacheable(method, res);
       if (res.headers.has(CACHEABLE_HEADER)) {
+        const seconds = Number(res.headers.get(EDGE_TTL_HEADER));
         res.headers.delete(CACHEABLE_HEADER);
+        res.headers.delete(EDGE_TTL_HEADER);
         // A request with extra parameters is answered fresh but never stored: query noise
         // can't fill the cache, and a stored page never carries someone else's parameters.
         if (cacheable && lookup && query.store) {
-          later(c, cacheOf().put(key, storedCopy(res, c.get('nonce'))));
+          const long = seconds
+            ? { seconds, features: await featuresOf(c), now: Date.now() }
+            : undefined;
+          later(c, cacheOf().put(key, storedCopy(res, c.get('nonce'), long)));
           res.headers.set('x-swarm-cache', 'miss');
         }
       }
@@ -220,11 +235,15 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
     carryHubSource(c);
     res = c.res;
 
-    // 6. Pages for signed-in readers and crawlers are never public, whatever the route said.
-    if (readerClass !== 'anonymous' && isHtmlResponse(res)) {
+    // 6. Pages for signed-in readers and crawlers are never public, whatever the route said. A
+    // public one is for readers without a session or a dismissed Smart Prompt: Vary keeps a cache
+    // in front of the worker, or the browser after a sign-in, from giving it to the others.
+    if (isHtmlResponse(res)) {
       const control = res.headers.get('cache-control') ?? '';
-      if (!/\b(private|no-store)\b/.test(control)) {
+      if (readerClass !== 'anonymous' && !/\b(private|no-store)\b/.test(control)) {
         res.headers.set('cache-control', 'private, no-cache');
+      } else if (/\bpublic\b/.test(control)) {
+        res.headers.append('vary', 'Cookie');
       }
     }
     // A design preview never sets a cookie, not even a refreshed reader session.
@@ -232,6 +251,22 @@ export function createEdge(deps: EdgeDeps = {}): MiddlewareHandler<SiteBindings>
     countPageView(c, res);
     return c.res;
   };
+}
+
+/** The features on for this Channel, as a short key (see edge/cache.ts, FEATURES_HEADER). */
+async function featuresOf(c: SiteContext): Promise<string> {
+  const flags = await siteFlags(c);
+  const on = Object.entries(flags).filter(([, enabled]) => enabled);
+  return (await sha256Hex(on.map(([key]) => key).join())).slice(0, 16);
+}
+
+/**
+ * Notes on an entry that its features were compared. Read again rather than copied from the one
+ * being sent, whose body arrives only as fast as the reader takes it.
+ */
+async function keepChecked(cache: Cache, key: string): Promise<void> {
+  const entry = await cache.match(key);
+  if (entry) await cache.put(key, checkedCopy(entry, Date.now()));
 }
 
 function isHtmlResponse(res: Response): boolean {

@@ -258,6 +258,9 @@ export interface CountResult {
 /** One counting pass over every pending referral (see the file comment for the rules). */
 export async function countReferrals(deps: ChampionDeps, now = Date.now()): Promise<CountResult> {
   const { db } = deps;
+  // Most minutes nothing is waiting, and then nothing below could find a row.
+  const waiting = await first(db, "SELECT 1 FROM referrals WHERE status = 'pending' LIMIT 1");
+  if (!waiting) return { held: 0, counted: 0, rejected: 0, awards: 0 };
   const held = await db
     .prepare(
       `UPDATE referrals SET status = 'held', review_reason = 'ip_cluster'

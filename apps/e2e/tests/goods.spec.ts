@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import {
+  addAuthenticatorApp,
   createPublication,
   enableWorkspaceFlag,
   expectAccessible,
@@ -30,6 +31,8 @@ test('a writer sells a PDF, a reader buys and downloads it, and a refund ends ac
   const channelId = /\/channels\/(ch_[0-9a-f]{32})/.exec(page.url())![1]!;
 
   // Stripe first: the dev Connect URL returns through the callback at once.
+  // Where the money goes needs a fresh second-factor check.
+  await addAuthenticatorApp(page);
   await page.goto(`/settings/payments?channel=${channelId}`);
   await page.getByRole('button', { name: 'Connect Stripe' }).click();
   await expect(page).toHaveURL(/connected=1/);

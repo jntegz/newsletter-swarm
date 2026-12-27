@@ -26,8 +26,16 @@ import { loadVersionGraph, memberMatchesRule, resolveWait, startFlowRun } from '
 import { pruneFlowEmailLedger } from './flows-holds';
 import { parseJson } from './flows-util';
 
-/** Events drained per 'flow_events' message; a full batch queues the next one. */
-export const FLOW_EVENTS_BATCH = 200;
+/** Events read, handled and stamped together. */
+export const FLOW_EVENTS_BATCH = 50;
+/** Pages one 'flow_events' message drains; what is left goes to the next message. */
+const EVENT_PAGES = 4;
+/**
+ * D1 allows 1,000 queries per invocation. Past this many the message stops after the event it is
+ * on, stamps what it handled and queues the next one, so a page that is too much work gets shorter
+ * instead of failing and coming back first forever.
+ */
+const EVENT_QUERY_BUDGET = 500;
 /** Members marked unengaged per (Channel, days) per daily run; the rest follow the next day. */
 export const UNENGAGED_BATCH = 1000;
 
@@ -314,121 +322,232 @@ export async function pruneFlowDecisions(db: D1Database): Promise<void> {
   }
 }
 
-/** Wakes wait_for_event waits an email_opened or link_clicked event satisfies. */
-async function wakeWaits(env: FlowsEnv, event: MemberEventRow, now: number): Promise<number> {
-  const payload = parseJson<Partial<MemberEventPayloads['link_clicked']>>(event.payload_json, {});
-  if (!payload.broadcastId) return 0;
-  const runs = await all<FlowRunRow>(
-    env.DB,
-    `SELECT * FROM flow_runs
-      WHERE member_id = ?1 AND status IN ('running', 'waiting') AND wait_json IS NOT NULL
-        AND json_extract(wait_json, '$.broadcastId') = ?2`,
-    event.member_id,
-    payload.broadcastId,
+/** `db`, counting the statements prepared on it (each one in a batch is a query of its own). */
+function countQueries(db: D1Database): { db: D1Database; used: () => number } {
+  let used = 0;
+  const counted = {
+    prepare: (sql: string) => {
+      used++;
+      return db.prepare(sql);
+    },
+    batch: <T>(statements: D1PreparedStatement[]) => db.batch<T>(statements),
+  };
+  return { db: counted as unknown as D1Database, used: () => used };
+}
+
+/** What one 'flow_events' message has already looked up, shared by its pages. */
+interface EnrolCaches {
+  /** Live Flows by Channel and event type. */
+  byTrigger: Map<string, Candidate[]>;
+  /** A start event's filter, per Member. */
+  filters: Map<string, boolean | null>;
+  /** The addresses a clicked link goes by. */
+  addresses: Map<string, string[]>;
+}
+
+async function cachedAddresses(
+  db: D1Database,
+  caches: EnrolCaches,
+  url: string,
+): Promise<string[]> {
+  let addresses = caches.addresses.get(url);
+  if (!addresses) {
+    addresses = await linkAddresses(db, url);
+    caches.addresses.set(url, addresses);
+  }
+  return addresses;
+}
+
+type ClickPayload = Partial<MemberEventPayloads['link_clicked']>;
+
+const mayWake = (event: MemberEventRow) =>
+  event.type === 'email_opened' || event.type === 'link_clicked';
+
+const waitKey = (memberId: string, broadcastId: string) => `${memberId}:${broadcastId}`;
+
+/**
+ * The runs the page's opens and clicks may wake, by Member and Broadcast. Read once, after the
+ * events: a run that starts waiting later looks for itself whether its event already happened
+ * (finish in flows-engine.ts, 'park').
+ */
+async function waitingRuns(
+  db: D1Database,
+  events: readonly MemberEventRow[],
+): Promise<Map<string, FlowRunRow[]>> {
+  const members = new Set<string>();
+  const broadcasts = new Set<string>();
+  for (const event of events) {
+    if (!mayWake(event)) continue;
+    const { broadcastId } = parseJson<ClickPayload>(event.payload_json, {});
+    if (!broadcastId) continue;
+    members.add(event.member_id);
+    broadcasts.add(broadcastId);
+  }
+  const waiting = new Map<string, FlowRunRow[]>();
+  if (!members.size) return waiting;
+  const runs = await all<FlowRunRow & { broadcast_id: string }>(
+    db,
+    `SELECT *, json_extract(wait_json, '$.broadcastId') AS broadcast_id FROM flow_runs
+      WHERE member_id IN (SELECT value FROM json_each(?1))
+        AND status IN ('running', 'waiting') AND wait_json IS NOT NULL
+        AND json_extract(wait_json, '$.broadcastId') IN (SELECT value FROM json_each(?2))`,
+    JSON.stringify([...members]),
+    JSON.stringify([...broadcasts]),
   );
-  let woken = 0;
+  for (const run of runs) {
+    const key = waitKey(run.member_id, run.broadcast_id);
+    waiting.set(key, [...(waiting.get(key) ?? []), run]);
+  }
+  return waiting;
+}
+
+/** Wakes wait_for_event waits an email_opened or link_clicked event satisfies. */
+async function wakeWaits(
+  env: FlowsEnv,
+  event: MemberEventRow,
+  waiting: Map<string, FlowRunRow[]>,
+  caches: EnrolCaches,
+  now: number,
+): Promise<void> {
+  const payload = parseJson<ClickPayload>(event.payload_json, {});
+  if (!payload.broadcastId) return;
+  const key = waitKey(event.member_id, payload.broadcastId);
+  const runs = waiting.get(key);
+  if (!runs) return;
+  const still: FlowRunRow[] = [];
   for (const run of runs) {
     const wait = parseJson<FlowRunWait | null>(run.wait_json, null);
-    if (!wait || run.current_node_id !== wait.node || event.created_at > wait.until) continue;
     // A human click implies an open (recordClick sets human_opened_at too).
     const satisfied =
-      wait.event === 'open' ||
-      (event.type === 'link_clicked' &&
-        (!wait.url ||
-          payload.url === wait.url ||
-          (!!payload.url && (await linkAddresses(env.DB, payload.url)).includes(wait.url))));
-    if (!satisfied) continue;
-    if (await resolveWait(env, run, wait, { event: event.type, seq: event.seq }, now)) woken++;
+      !!wait &&
+      run.current_node_id === wait.node &&
+      event.created_at <= wait.until &&
+      (wait.event === 'open' ||
+        (event.type === 'link_clicked' &&
+          (!wait.url ||
+            payload.url === wait.url ||
+            (!!payload.url &&
+              (await cachedAddresses(env.DB, caches, payload.url)).includes(wait.url)))));
+    if (!satisfied) still.push(run);
+    else await resolveWait(env, run, wait, { event: event.type, seq: event.seq }, now);
   }
-  return woken;
+  waiting.set(key, still);
+}
+
+/** Starts the runs one event starts. Returns how many. */
+async function enrolFromEvent(
+  env: FlowsEnv,
+  event: MemberEventRow,
+  caches: EnrolCaches,
+  decisions: Map<string, PendingDecision>,
+  now: number,
+): Promise<number> {
+  const db = env.DB;
+  if (!TRIGGER_TYPES.has(event.type)) return 0;
+  const type = event.type as FlowTriggerType;
+  const key = `${event.channel_id}:${type}`;
+  let flows = caches.byTrigger.get(key);
+  if (!flows) {
+    flows = await candidates(db, event.channel_id, type);
+    caches.byTrigger.set(key, flows);
+  }
+  if (!flows.length) return 0;
+  let payload = parseJson<unknown>(event.payload_json, {});
+  if (type === 'link_clicked') {
+    const url = (payload as { url?: unknown }).url;
+    if (typeof url === 'string') {
+      payload = {
+        ...(payload as object),
+        linkAddresses: await cachedAddresses(db, caches, url),
+      };
+    }
+  }
+  let started = 0;
+  for (const flow of flows) {
+    const choice = await chooseStartEvent(flow.triggers, type, payload, async (filter, index) => {
+      // The enrolment filter is evaluated against the Member as they are now.
+      const filterKey = `${flow.id}:${flow.version}:${index}:${event.member_id}`;
+      let ok = caches.filters.get(filterKey);
+      if (ok === undefined) {
+        ok = await memberMatchesRule(
+          db,
+          { member_id: event.member_id, channel_id: event.channel_id },
+          filter,
+          now,
+        );
+        caches.filters.set(filterKey, ok);
+      }
+      return ok;
+    });
+    if (!choice) continue;
+    const decisionKey = `${flow.id}:${event.member_id}`;
+    const decide = (outcome: PendingDecision['outcome']) =>
+      decisions.set(decisionKey, { memberId: event.member_id, flowId: flow.id, outcome });
+    if ('reason' in choice) {
+      decide({ version: flow.version, reason: choice.reason, event: type });
+      continue;
+    }
+    const runId = await startFlowRun(env, {
+      flowId: flow.id,
+      version: flow.version,
+      memberId: event.member_id,
+      channelId: event.channel_id,
+      triggerEventSeq: event.seq,
+      context: { trigger: { type, payload, seq: event.seq, index: choice.index } },
+      ...sameMomentGuard(flow, event.created_at),
+      now,
+    });
+    if (runId) {
+      started++;
+      decide(null);
+    } else {
+      const reason = await whyRunRefused(db, flow, event);
+      if (reason) decide({ version: flow.version, reason, event: type });
+    }
+  }
+  return started;
 }
 
 /**
- * Drains member_events (a bounded batch per call) and enrols Members in matching live Flows.
+ * Drains member_events (a bounded number per call) and enrols Members in matching live Flows.
  * Returns how many runs were created. Safe to run concurrently with itself: enrolment is
  * guarded by flow_runs_one_open and by the trigger event seq, wake-ups by the pending wait step,
- * and events are stamped processed only after their runs exist. A full batch queues another
- * 'flow_events' message.
+ * and events are stamped processed only after their runs exist. An event that fails leaves itself
+ * and the ones after it unstamped, for the retry. While events are left, another 'flow_events'
+ * message is queued.
  */
 export async function enrollFromEvents(env: FlowsEnv, now: number): Promise<number> {
-  const db = env.DB;
-  const events = await pendingMemberEvents(db, FLOW_EVENTS_BATCH);
-  if (!events.length) return 0;
-  const byTrigger = new Map<string, Candidate[]>();
-  const filters = new Map<string, boolean | null>();
-  // Latest per Member and Flow; a Member can have many events in one batch.
-  const decisions = new Map<string, PendingDecision>();
+  const queries = countQueries(env.DB);
+  const db = queries.db;
+  const counted: FlowsEnv = { ...env, DB: db };
+  const caches: EnrolCaches = { byTrigger: new Map(), filters: new Map(), addresses: new Map() };
   let started = 0;
-  for (const event of events) {
-    if (event.type === 'email_opened' || event.type === 'link_clicked') {
-      await wakeWaits(env, event, now);
-    }
-    if (!TRIGGER_TYPES.has(event.type)) continue;
-    const type = event.type as FlowTriggerType;
-    const key = `${event.channel_id}:${type}`;
-    let flows = byTrigger.get(key);
-    if (!flows) {
-      flows = await candidates(db, event.channel_id, type);
-      byTrigger.set(key, flows);
-    }
-    if (!flows.length) continue;
-    let payload = parseJson<unknown>(event.payload_json, {});
-    if (type === 'link_clicked') {
-      const url = (payload as { url?: unknown }).url;
-      if (typeof url === 'string') {
-        payload = { ...(payload as object), linkAddresses: await linkAddresses(db, url) };
+  for (let page = 0; page < EVENT_PAGES; page++) {
+    const events = await pendingMemberEvents(db, FLOW_EVENTS_BATCH);
+    if (!events.length) return started;
+    const waiting = await waitingRuns(db, events);
+    // Latest per Member and Flow; a Member can have many events in one page.
+    const decisions = new Map<string, PendingDecision>();
+    const handled: number[] = [];
+    let failure: { error: unknown } | null = null;
+    try {
+      for (const event of events) {
+        if (mayWake(event)) await wakeWaits(counted, event, waiting, caches, now);
+        started += await enrolFromEvent(counted, event, caches, decisions, now);
+        handled.push(event.seq);
+        // The decisions are written below, one query each.
+        if (queries.used() + decisions.size >= EVENT_QUERY_BUDGET) break;
       }
+    } catch (error) {
+      failure = { error };
     }
-    for (const flow of flows) {
-      const choice = await chooseStartEvent(flow.triggers, type, payload, async (filter, index) => {
-        // The enrolment filter is evaluated against the Member as they are now.
-        const filterKey = `${flow.id}:${flow.version}:${index}:${event.member_id}`;
-        let ok = filters.get(filterKey);
-        if (ok === undefined) {
-          ok = await memberMatchesRule(
-            db,
-            { member_id: event.member_id, channel_id: event.channel_id },
-            filter,
-            now,
-          );
-          filters.set(filterKey, ok);
-        }
-        return ok;
-      });
-      if (!choice) continue;
-      const decisionKey = `${flow.id}:${event.member_id}`;
-      const decide = (outcome: PendingDecision['outcome']) =>
-        decisions.set(decisionKey, { memberId: event.member_id, flowId: flow.id, outcome });
-      if ('reason' in choice) {
-        decide({ version: flow.version, reason: choice.reason, event: type });
-        continue;
-      }
-      const runId = await startFlowRun(env, {
-        flowId: flow.id,
-        version: flow.version,
-        memberId: event.member_id,
-        channelId: event.channel_id,
-        triggerEventSeq: event.seq,
-        context: { trigger: { type, payload, seq: event.seq, index: choice.index } },
-        ...sameMomentGuard(flow, event.created_at),
-        now,
-      });
-      if (runId) {
-        started++;
-        decide(null);
-      } else {
-        const reason = await whyRunRefused(db, flow, event);
-        if (reason) decide({ version: flow.version, reason, event: type });
-      }
-    }
+    await writeDecisions(db, decisions.values(), now);
+    await markMemberEventsProcessed(db, handled, now);
+    if (failure) throw failure.error;
+    if (handled.length === events.length && events.length < FLOW_EVENTS_BATCH) return started;
+    if (queries.used() >= EVENT_QUERY_BUDGET) break;
   }
-  await writeDecisions(db, decisions.values(), now);
-  await markMemberEventsProcessed(
-    db,
-    events.map((e) => e.seq),
-    now,
-  );
-  if (events.length === FLOW_EVENTS_BATCH) await env.JOBS_QUEUE.send({ type: 'flow_events' });
+  await env.JOBS_QUEUE.send({ type: 'flow_events' });
   return started;
 }
 

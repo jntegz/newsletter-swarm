@@ -157,17 +157,24 @@ interface RateLimiterStub {
 
 /** Limits per key, as [hits, window ms]. */
 const LIMITS = {
-  /** Form submissions from one IP, across forms. */
+  /** Form submissions from one caller, across forms. */
   subscribeIp: [10, 10 * 60_000],
-  /** Form submissions to one form, from everywhere: a flood guard. */
+  /**
+   * Form submissions to one form, from everywhere: a flood guard. Counted only once the challenge
+   * is passed: posts a script can make for free must not be able to take the form offline.
+   */
   subscribeForm: [600, 10 * 60_000],
-  /** Member Center link requests from one IP, and for one address. */
+  /** Member Center link requests from one caller, and, past the challenge, for one address. */
   linkIp: [5, 60 * 60_000],
   linkEmail: [3, 60 * 60_000],
-  /** Requests from the public data request page, from one IP and for one address. */
+  /**
+   * Requests from the public data request page: from one caller, and, past the challenge, for one
+   * address and for one publication, whose sending domain carries the mail to every address typed.
+   */
   rightsIp: [5, 60 * 60_000],
   rightsEmail: [3, 24 * 60 * 60_000],
-  /** Confirm, leave and Member Center actions from one IP. */
+  rightsChannel: [60, 60 * 60_000],
+  /** Confirm, leave and Member Center actions from one caller. */
   actionIp: [30, 10 * 60_000],
   /**
    * Notices of a change made through a Member Center link, per Member: enough for real use, few
@@ -179,14 +186,16 @@ const LIMITS = {
 } as const satisfies Record<string, readonly [number, number]>;
 
 /**
- * Counts a hit against each key and returns the longest retry wait, or 0 when every key allowed
- * it. A limiter that can't be reached refuses (fails closed), except in development.
+ * Counts a hit against each key in turn and returns the wait of the first that refuses, or 0 when
+ * every key allowed it. The keys after a refusal aren't counted: a blocked caller must not go on
+ * using up a limit others share. So the caller's own key goes first, then the ones that belong to
+ * someone else (an address, a form, a publication). A limiter that can't be reached refuses
+ * (fails closed), except in development.
  */
 export async function rateLimit(
   env: CaptureEnv,
   checks: [key: string, limit: keyof typeof LIMITS][],
 ): Promise<number> {
-  let wait = 0;
   for (const [key, name] of checks) {
     const [limit, windowMs] = LIMITS[name];
     try {
@@ -194,13 +203,13 @@ export async function rateLimit(
         env.RATE_LIMITER.idFromName(`${name}:${key}`),
       ) as unknown as RateLimiterStub;
       const result = await stub.hit(limit, windowMs);
-      if (!result.allowed) wait = Math.max(wait, result.retryAfterSeconds);
+      if (!result.allowed) return Math.max(1, result.retryAfterSeconds);
     } catch (error) {
       log.error('rate limiter unavailable', { error: (error as Error).message });
       if (env.ENVIRONMENT !== 'development') return 60;
     }
   }
-  return wait;
+  return 0;
 }
 
 /** A stable, non-reversible key for an address, so limiter names never hold emails. */

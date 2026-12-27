@@ -302,4 +302,81 @@ describe('unsubscribing inactive readers', () => {
     expect(await runAt(w, deps, now)).toMatchObject({ noticed: 1, unsubscribed: 0 });
     expect(await member(silent)).toMatchObject({ status: 'active', sunset_notice_at: now });
   });
+
+  it("passes by a reader whose notice can't be sent, and doesn't count them as told", async () => {
+    const w = await world({ sunsetDays: 180 });
+    const readers: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const id = await reader(w);
+      await quietMail(w, id);
+      readers.push(id);
+    }
+    const [refused, ...others] = [...readers].sort();
+    const deps = recordingDeps();
+    const send = deps.mail.send.bind(deps.mail);
+    deps.mail.send = async (mail: OutgoingMail) => {
+      if (mail.to === `${refused}@example.org`) throw new Error('address refused');
+      return send(mail);
+    };
+    const result = await runAt(w, deps, now);
+    expect(result).toMatchObject({ noticed: 2, more: false });
+    expect(result.failures.map((f) => f.id)).toEqual([refused]);
+    expect(await member(refused!)).toMatchObject({ status: 'active', sunset_notice_at: null });
+    for (const id of others) expect((await member(id))!.sunset_notice_at).toBe(now);
+
+    // After the grace period the others go; the one who was never told stays.
+    const later = now + (SUNSET_NOTICE_DAYS + 1) * DAY;
+    expect(await runAt(w, deps, later)).toMatchObject({ unsubscribed: 2, noticed: 0 });
+    expect((await member(refused!))!.status).toBe('active');
+  });
+
+  it('goes on after the people whose notice failed instead of starting with them again', async () => {
+    const w = await world({ sunsetDays: 180 });
+    const at = now - 500 * DAY;
+    const broadcasts = [];
+    for (let i = 0; i <= SUNSET_MIN_SENT; i++) broadcasts.push(await post(w, now - (10 + i) * DAY));
+    // More people than one run may write to, and every address in the first half is refused.
+    const people = Array.from({ length: 110 }, () => newId('member')).sort();
+    for (const id of people) {
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO members (id, channel_id, email, status, created_at, updated_at)
+           VALUES (?1, ?2, ?1 || '@example.org', 'active', ?3, ?3)`,
+        ).bind(id, w.channelId, at),
+        ...broadcasts.map((broadcastId, i) =>
+          env.DB.prepare(
+            `INSERT INTO deliveries (id, broadcast_id, channel_id, member_id, email, status, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?4 || '@example.org', 'delivered', ?5)`,
+          ).bind(newId('delivery'), broadcastId, w.channelId, id, now - (10 + i) * DAY),
+        ),
+      ]);
+    }
+    const refused = new Set(people.slice(0, 55).map((id) => `${id}@example.org`));
+    const deps = recordingDeps();
+    const tried: string[] = [];
+    const send = deps.mail.send.bind(deps.mail);
+    deps.mail.send = async (mail: OutgoingMail) => {
+      // The Channels of the tests above are in the same database.
+      if (people.includes(mail.to.split('@')[0]!)) tried.push(mail.to);
+      if (refused.has(mail.to)) throw new Error('address refused');
+      return send(mail);
+    };
+    const first = await runAt(w, deps, now);
+    expect(first.more).toBe(true);
+    expect(first.failures.length).toBeGreaterThan(40);
+    expect(tried.length).toBeLessThanOrEqual(50);
+    let runs = 1;
+    for (let more = true; more; runs++) {
+      ({ more } = await sunsetInactiveMembers({ ...deps, now: () => now }, now));
+    }
+    expect(runs).toBeLessThanOrEqual(4);
+    // One pass takes everyone once, and gets to all who can be told.
+    expect(new Set(tried).size).toBe(tried.length);
+    expect(tried).toHaveLength(110);
+    expect(tried.filter((to) => !refused.has(to))).toHaveLength(55);
+    // The next pass starts from the front again.
+    tried.length = 0;
+    await sunsetInactiveMembers({ ...deps, now: () => now + DAY }, now + DAY);
+    expect(tried[0]).toBe(`${people[0]}@example.org`);
+  });
 });

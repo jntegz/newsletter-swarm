@@ -29,7 +29,7 @@ async function minuteCron(request: APIRequestContext) {
   expect(res.status()).toBe(200);
 }
 
-/** Flags go on the workspace before the publication exists, since flags are cached for a minute. */
+/** Flags go on the workspace before the publication exists. */
 async function publication(
   page: Page,
   request: APIRequestContext,

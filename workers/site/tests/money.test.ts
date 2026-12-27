@@ -4,6 +4,7 @@ import { meterPeriodKey, newId } from '@swarm/domain';
 import {
   GIFT_ARTICLE_MAX_READS,
   METER_READS_KEEP_MS,
+  addressMarker,
   pruneSiteEdge,
   DevStripe,
   confirmRequest,
@@ -667,9 +668,7 @@ describe('/subscribe', () => {
     expect(html).toContain('class="cf-turnstile"');
     expect(html).toContain('data-action="checkout"');
     expect(html).toContain('https://challenges.cloudflare.com/turnstile/v0/api.js');
-    expect(res.headers.get('cache-control')).toBe(
-      'public, s-maxage=300, stale-while-revalidate=86400',
-    );
+    expect(res.headers.get('cache-control')).toBe('public, max-age=0, s-maxage=300');
     const csp = res.headers.get('content-security-policy') ?? '';
     expect(csp).toContain('script-src');
     expect(csp).toMatch(/script-src 'nonce-[^']+' https:\/\/challenges\.cloudflare\.com/);
@@ -790,6 +789,46 @@ describe('PayPal on the plans page', () => {
       .bind(ch.channelId)
       .first();
     expect(row).toEqual({ email: 'reader@example.com', intent: 'subscribe', status: 'open' });
+  });
+
+  it('takes only a real address, and never one that was erased, like the Stripe checkout', async () => {
+    const ch = await seedMoney({ account: 'none' });
+    await connectPayPal(ch.channelId, ch.workspaceId);
+    const subscribe = (email: string) =>
+      post(ch, '/_swarm/checkout/paypal', {
+        'cf-turnstile-response': 'token',
+        levelId: ch.levels.basic,
+        interval: 'month',
+        email,
+      });
+    for (const email of ['a@b@example.com', 'someone@example', '<reader@example.com>']) {
+      const res = await subscribe(email);
+      expect(res.status, email).toBe(400);
+      expect(await res.text(), email).toContain('Enter a valid email address.');
+    }
+    const erased = uniqueEmail('erased');
+    const id = newId('suppression');
+    await env.DB.prepare(
+      `INSERT INTO suppressions (id, workspace_id, email, email_hash, reason, detail, created_at)
+       VALUES (?1, ?2, ?3, ?4, 'manual', 'erased', 0)`,
+    )
+      .bind(
+        id,
+        ch.workspaceId,
+        `erased+${id}@invalid`,
+        await addressMarker(env.DB, ch.workspaceId, erased, parseKeyring(env.TEST_FIELD_KEYS)),
+      )
+      .run();
+    const res = await subscribe(erased);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('This address can’t be used here. Enter another one.');
+    expect(
+      await env.DB.prepare('SELECT count(*) AS n FROM checkout_sessions WHERE channel_id = ?1')
+        .bind(ch.channelId)
+        .first('n'),
+    ).toBe(0);
+    // The address stays optional: PayPal asks for one itself.
+    expect((await subscribe('')).status).toBe(303);
   });
 
   it('is refused cross-site and when PayPal isn’t connected', async () => {
@@ -1799,6 +1838,52 @@ describe('gift articles', () => {
       .run();
     expect(await reads(posted)).toBe(true);
     expect(await reads(posted)).toBe(false);
+  });
+
+  it('counts only a person’s reads, and shows anything automated the gate', async () => {
+    const ch = await seedMoney({ flags: ['gift_articles'] });
+    const reader = await paidReader(ch, ch.levels.basic);
+    const minted = await (
+      await post(
+        ch,
+        '/_swarm/gift-article',
+        { dispatchId: ch.dispatches.paid },
+        { cookie: reader.cookie },
+      )
+    ).text();
+    const url = new URL(/value="(http[^"]+)"/.exec(minted)![1]!.replace(/&amp;/g, '&'));
+    const path = `${url.pathname}${url.search}`;
+    const used = () =>
+      env.DB.prepare('SELECT reads FROM gift_article_links WHERE member_id = ?1')
+        .bind(reader.memberId)
+        .first('reads');
+
+    const automated: [string, RequestInit][] = [
+      ['a chat app’s preview', { headers: { 'user-agent': 'Slackbot-LinkExpanding 1.0' } }],
+      ['another one', { headers: { 'user-agent': 'WhatsApp/2.23.20.0 A' } }],
+      ['no User-Agent', {}],
+      [
+        'a prefetch',
+        { headers: { 'user-agent': BROWSER_UA, 'sec-purpose': 'prefetch;prerender' } },
+      ],
+      ['a HEAD', { method: 'HEAD', headers: { 'user-agent': BROWSER_UA } }],
+    ];
+    for (const [what, init] of automated) {
+      const res = await call(site, `${ch.origin}${path}`, init);
+      expect(res.status, what).toBe(200);
+      const html = await res.text();
+      expect(html, what).not.toContain('Secret paid one.');
+      if (init.method !== 'HEAD') {
+        // Enough for the preview card, which is all it is for.
+        expect(html, what).toContain('Free part of paid-one.');
+        expect(html, what).toContain('<meta property="og:title"');
+      }
+      // Never kept for the person who opens the same link next.
+      expect(res.headers.get('cache-control'), what).toBe('private, no-store');
+    }
+    expect(await used()).toBe(0);
+    expect(await (await page(ch, path)).text()).toContain('Secret paid one.');
+    expect(await used()).toBe(1);
   });
 });
 

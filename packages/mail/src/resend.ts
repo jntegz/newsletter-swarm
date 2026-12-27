@@ -3,12 +3,15 @@
  * that want a quick start. SES stays the primary engine; Resend has no configuration sets or
  * dedicated IPs, so dedicated sending is SES-only.
  *
- * - Sends go to POST /emails with an Idempotency-Key (the Message-ID), so a retried request
- *   never mails twice. Swarm's tags ride along as Resend tags and come back on webhooks.
+ * - Sends go to POST /emails with an Idempotency-Key (the Message-ID), and a post's emails to
+ *   POST /emails/batch with one key for the request. A request that got no clear answer is made
+ *   again once with the same key, so it never mails twice. Swarm's tags ride along as Resend tags
+ *   and come back on webhooks.
  * - Domains are created with a custom return path ("bounce", Swarm's MAIL FROM subdomain) and
  *   open and click tracking off: Swarm tracks opens and clicks itself.
  */
 import {
+  askProvider,
   IdentityExistsError,
   MailProviderError,
   retryAfterSeconds,
@@ -37,6 +40,7 @@ interface ResendConfig {
   fetch?: typeof fetch;
   /** Tests only. */
   baseUrl?: string;
+  timeoutMs?: number;
 }
 
 /** Resend error names that mean the account can't send at all. */
@@ -69,6 +73,39 @@ export class ResendError extends MailProviderError {
     return HALTING_NAMES.has(this.code) || this.status === 401 || this.status === 403;
   }
 }
+
+/** One email as Resend's send endpoints take it. */
+interface ResendEmail {
+  from: string;
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  replyTo?: string;
+  headers?: Record<string, string>;
+  tags?: Record<string, string>;
+}
+
+function resendBody(input: ResendEmail): Record<string, unknown> {
+  const tags = Object.entries(input.tags ?? {}).map(([name, value]) => ({
+    name: sanitizeTag(name),
+    value: sanitizeTag(value),
+  }));
+  const headers = input.headers ?? {};
+  return {
+    from: input.from,
+    to: [input.to],
+    subject: input.subject,
+    html: input.html,
+    text: input.text,
+    ...(input.replyTo ? { reply_to: input.replyTo } : {}),
+    ...(Object.keys(headers).length ? { headers } : {}),
+    ...(tags.length ? { tags } : {}),
+  };
+}
+
+/** No answer, or a server error: the request may have been carried out all the same. */
+const isUnclear = (error: unknown) => !(error instanceof MailProviderError) || error.status >= 500;
 
 interface ResendRecord {
   record?: string;
@@ -195,18 +232,22 @@ export class ResendClient implements DomainIdentities {
     body?: unknown,
     headers: Record<string, string> = {},
   ): Promise<T> {
-    const res = await this.fetcher(`${this.base}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${this.config.apiKey}`,
-        // Resend refuses requests without a User-Agent; Workers' fetch sends none.
-        'user-agent': 'swarm-newsletter',
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-        ...headers,
+    const { res, text } = await askProvider(
+      this.fetcher,
+      `${this.base}${path}`,
+      {
+        method,
+        headers: {
+          authorization: `Bearer ${this.config.apiKey}`,
+          // Resend refuses requests without a User-Agent; Workers' fetch sends none.
+          'user-agent': 'swarm-newsletter',
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...headers,
+        },
+        body: body === undefined ? null : JSON.stringify(body),
       },
-      body: body === undefined ? null : JSON.stringify(body),
-    });
-    const text = await res.text();
+      this.config.timeoutMs,
+    );
     if (!res.ok) {
       let code = `http_${res.status}`;
       let message = text.slice(0, 300) || `Resend answered ${res.status}`;
@@ -227,41 +268,45 @@ export class ResendClient implements DomainIdentities {
     return (text ? JSON.parse(text) : {}) as T;
   }
 
+  /**
+   * A send. Without a clear answer it is made again once, at once and unchanged: Resend answers a
+   * repeated key with what the first request did. The send pipeline's own retry can't do that,
+   * because it signs new links and so sends a new email.
+   */
+  private async post<T>(path: string, body: unknown, idempotencyKey?: string): Promise<T> {
+    if (!idempotencyKey) return this.request<T>('POST', path, body);
+    const headers = { 'idempotency-key': idempotencyKey.slice(0, 256) };
+    try {
+      return await this.request<T>('POST', path, body, headers);
+    } catch (error) {
+      if (!isUnclear(error)) throw error;
+      return this.request<T>('POST', path, body, headers);
+    }
+  }
+
   /** POST /emails. Returns Resend's email id (webhooks carry it as data.email_id). */
-  async sendEmail(input: {
-    from: string;
-    to: string;
-    subject: string;
-    html: string;
-    text: string;
-    replyTo?: string;
-    headers?: Record<string, string>;
-    tags?: Record<string, string>;
-    idempotencyKey?: string;
-  }): Promise<string> {
-    const tags = Object.entries(input.tags ?? {}).map(([name, value]) => ({
-      name: sanitizeTag(name),
-      value: sanitizeTag(value),
-    }));
-    const headers = input.headers ?? {};
-    const result = await this.request<{ id?: string }>(
-      'POST',
+  async sendEmail(input: ResendEmail & { idempotencyKey?: string }): Promise<string> {
+    const result = await this.post<{ id?: string }>(
       '/emails',
-      {
-        from: input.from,
-        to: [input.to],
-        subject: input.subject,
-        html: input.html,
-        text: input.text,
-        ...(input.replyTo ? { reply_to: input.replyTo } : {}),
-        ...(Object.keys(headers).length ? { headers } : {}),
-        ...(tags.length ? { tags } : {}),
-      },
-      input.idempotencyKey ? { 'idempotency-key': input.idempotencyKey.slice(0, 256) } : {},
+      resendBody(input),
+      input.idempotencyKey,
     );
     if (!result.id)
       throw new ResendError(502, 'missing_id', 'Resend accepted the email without an id');
     return result.id;
+  }
+
+  /**
+   * POST /emails/batch: all of them, or none when Resend refuses one. Returns the email ids in
+   * order; null where Resend accepted an email without saying its id.
+   */
+  async sendEmails(inputs: ResendEmail[], idempotencyKey: string): Promise<(string | null)[]> {
+    const result = await this.post<{ data?: { id?: string }[] }>(
+      '/emails/batch',
+      inputs.map(resendBody),
+      idempotencyKey,
+    );
+    return inputs.map((_, i) => result.data?.[i]?.id ?? null);
   }
 
   /** The domain with this name, or null. */
@@ -356,15 +401,20 @@ export class ResendClient implements DomainIdentities {
 export class ResendMail implements MailAdapter {
   /** Resend allows 10 requests a second per team; 8 in flight leaves room for other mail. */
   readonly maxConcurrency = 8;
+  /** Resend takes 100 at once; a Broadcast batch is 50. */
+  readonly maxBatch = 50;
 
   constructor(
     private readonly client: ResendClient,
     private readonly messageIdDomain: string,
   ) {}
 
-  async send(mail: OutgoingMail): Promise<SentMail> {
-    const messageId = mail.messageId ?? `${crypto.randomUUID()}@${this.messageIdDomain}`;
-    const id = await this.client.sendEmail({
+  private messageId(mail: OutgoingMail): string {
+    return mail.messageId ?? `${crypto.randomUUID()}@${this.messageIdDomain}`;
+  }
+
+  private email(mail: OutgoingMail): ResendEmail {
+    return {
       from: formatAddress(mail.from),
       to: mail.to,
       subject: mail.subject,
@@ -375,8 +425,23 @@ export class ResendMail implements MailAdapter {
       // sets its own Message-ID, so ours becomes the Idempotency-Key instead.
       headers: { ...mail.headers },
       tags: { category: mail.category, ...mail.tags },
-      idempotencyKey: messageId,
-    });
-    return { messageId: id };
+    };
+  }
+
+  async send(mail: OutgoingMail): Promise<SentMail> {
+    const idempotencyKey = this.messageId(mail);
+    return { messageId: await this.client.sendEmail({ ...this.email(mail), idempotencyKey }) };
+  }
+
+  async sendMany(mails: OutgoingMail[]): Promise<SentMail[]> {
+    const own = mails.map((mail) => this.messageId(mail));
+    // Message-IDs are never reused, so the first one names this request and no other.
+    const key = `batch/${mails.length}/${own[0]}`;
+    const ids = await this.client.sendEmails(
+      mails.map((mail) => this.email(mail)),
+      key,
+    );
+    // Accepted without an id still went out: Swarm's own id stands in, so nobody is mailed twice.
+    return ids.map((id, i) => ({ messageId: id ?? own[i]! }));
   }
 }

@@ -16,6 +16,7 @@ import {
   WEBHOOK_FANOUT_MAX_DELIVERIES,
   WEBHOOK_FANOUT_PAGE,
   applyRosterChanges,
+  WEBHOOK_BROKEN_RETRY_SECONDS,
   WEBHOOK_DISABLE_AFTER_MS,
   WEBHOOK_RETENTION_MS,
   WEBHOOK_SWEEP_GRACE_MS,
@@ -44,6 +45,7 @@ import {
 import { beforeEach, describe, expect, it } from 'vitest';
 import { encrypt } from '@swarm/vault/testing';
 import { verifySwarmSignature } from '../../../docs/examples/verify-webhook';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { runBulk } from '../src/handlers/bulk';
 import { consume } from '../src/index';
 import { parseJobsEnv } from '../src/env';
@@ -54,6 +56,7 @@ import {
   count,
   jobsEnv,
   one,
+  planOf,
   seedChannel,
   seedFeedAdmin,
   testFieldKeys,
@@ -1248,10 +1251,12 @@ describe('delivery', () => {
     for (const id of deferred) {
       const row = await delivery(id);
       expect(row).toMatchObject({ attempts: 0, status: 'pending' });
-      expect(Number(row.next_attempt_at)).toBe(now + WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000);
+      const wait = Number(row.next_attempt_at) - now;
+      expect(wait).toBeGreaterThanOrEqual(WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000);
+      expect(wait).toBeLessThanOrEqual(2 * WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000);
       expect(h.queue.messages).toContainEqual({
         deliveryId: id,
-        delaySeconds: WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS,
+        delaySeconds: Math.ceil(wait / 1000),
       });
     }
     // Every place was given back: the deferred ones go when they are due.
@@ -1261,21 +1266,100 @@ describe('delivery', () => {
         endpoint.id,
       ),
     ).toBe(0);
-    const later = now + WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000;
+    const later = now + 2 * WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000;
     for (const id of deferred) expect(await deliverWebhook(h.env, id, later)).toBe('succeeded');
+  });
+
+  /** Takes every place of the endpoint, as deliveries in flight do. */
+  const fillEndpoint = (endpointId: string, until: number) =>
+    env.DB.batch(
+      Array.from({ length: WEBHOOK_ENDPOINT_MAX_CONCURRENT }, () =>
+        env.DB.prepare(
+          'INSERT INTO webhook_endpoint_leases (id, endpoint_id, expires_at) VALUES (?1, ?2, ?3)',
+        ).bind(crypto.randomUUID(), endpointId, until),
+      ),
+    );
+  const leasesOf = (endpointId: string) =>
+    count('SELECT count(*) AS n FROM webhook_endpoint_leases WHERE endpoint_id = ?1', endpointId);
+
+  it('puts a delivery to a busy endpoint off in one trip, without reading or signing', async () => {
+    const r = receiver();
+    const { h, id, endpoint } = await oneDelivery(r.fetcher);
+    const now = Date.now();
+    await fillEndpoint(endpoint.id, now + 60_000);
+    let signed = 0;
+    const wenv: WebhooksEnv = {
+      ...h.env,
+      signDelivery: (...args) => {
+        signed++;
+        return h.env.signDelivery(...args);
+      },
+    };
+    let outcome = '';
+    const cost = await costOf(env.DB, async (db) => {
+      outcome = await deliverWebhook({ ...wenv, DB: db }, id, now);
+    });
+    expect(outcome).toBe('deferred');
+    expect(cost.trips).toBe(1);
+    expect(signed).toBe(0);
+    expect(await leasesOf(endpoint.id)).toBe(WEBHOOK_ENDPOINT_MAX_CONCURRENT);
+    // A second message for it, early, changes nothing and queues nothing.
+    const queued = h.queue.messages.length;
+    expect(await deliverWebhook(wenv, id, now + 1000)).toBe('skipped');
+    expect(h.queue.messages).toHaveLength(queued);
+  });
+
+  it('spreads the deliveries that wait for a busy endpoint', async () => {
+    const seed = await seedChannel();
+    const endpoint = await makeEndpoint(seed);
+    const h = harness(receiver().fetcher);
+    const now = Date.now();
+    await fillEndpoint(endpoint.id, now + 60_000);
+    const waits = new Set<number>();
+    for (let i = 0; i < 8; i++) {
+      const id = await sendTestWebhook(
+        h.env,
+        { id: endpoint.id, workspace_id: seed.workspaceId, channel_id: null },
+        'member.created',
+      );
+      expect(await deliverWebhook(h.env, id, now)).toBe('deferred');
+      waits.add(Number((await delivery(id)).next_attempt_at));
+    }
+    expect(waits.size).toBeGreaterThan(1);
+  });
+
+  it('gives the place back whatever way the attempt ends', async () => {
+    const canceled = await oneDelivery(receiver().fetcher, { status: 'paused' });
+    expect(await deliverWebhook(canceled.h.env, canceled.id)).toBe('canceled');
+    expect(await leasesOf(canceled.endpoint.id)).toBe(0);
+
+    const refused = await oneDelivery(receiver().fetcher, { url: 'https://10.0.0.1/in' });
+    expect(await deliverWebhook(refused.h.env, refused.id)).toBe('failed');
+    expect(await leasesOf(refused.endpoint.id)).toBe(0);
+
+    // The vault can't be reached: no attempt is used, and the queue's next try can claim it.
+    const r = receiver();
+    const broken = await oneDelivery(r.fetcher);
+    const now = Date.now();
+    await expect(
+      deliverWebhook(
+        { ...broken.h.env, signDelivery: () => Promise.reject(new Error('no vault')) },
+        broken.id,
+        now,
+      ),
+    ).rejects.toThrow('no vault');
+    expect(await leasesOf(broken.endpoint.id)).toBe(0);
+    expect(await delivery(broken.id)).toMatchObject({ attempts: 0, status: 'pending' });
+    const again = now + WEBHOOK_BROKEN_RETRY_SECONDS * 1000;
+    expect(await deliverWebhook(broken.h.env, broken.id, again)).toBe('succeeded');
+    expect(r.requests).toHaveLength(1);
   });
 
   it('another endpoint is not held by a busy one', async () => {
     const seed = await seedChannel();
     const busy = await makeEndpoint(seed);
     const now = Date.now();
-    await env.DB.batch(
-      Array.from({ length: WEBHOOK_ENDPOINT_MAX_CONCURRENT }, () =>
-        env.DB.prepare(
-          'INSERT INTO webhook_endpoint_leases (id, endpoint_id, expires_at) VALUES (?1, ?2, ?3)',
-        ).bind(crypto.randomUUID(), busy.id, now + 60_000),
-      ),
-    );
+    await fillEndpoint(busy.id, now + 60_000);
     const r = receiver();
     const h = harness(r.fetcher);
     const held = await sendTestWebhook(
@@ -1379,6 +1463,42 @@ describe('sweep and housekeeping', () => {
     expect(h.queue.messages.map((m) => m.deliveryId)).not.toContain(id);
     await sweepWebhooks(h.env, now + WEBHOOK_SWEEP_GRACE_MS + 1000);
     expect(h.queue.messages.map((m) => m.deliveryId)).toContain(id);
+  });
+
+  it('re-queues one behind a backlog once per grace, and one whose message is lost again', async () => {
+    const seed = await seedChannel();
+    const endpoint = await makeEndpoint(seed);
+    const r = receiver();
+    const h = harness(r.fetcher);
+    const id = await sendTestWebhook(
+      h.env,
+      { id: endpoint.id, workspace_id: seed.workspaceId, channel_id: null },
+      'member.created',
+    );
+    const mine = () => h.queue.messages.filter((m) => m.deliveryId === id).length;
+    h.queue.messages.length = 0;
+    const start = Date.now() + WEBHOOK_SWEEP_GRACE_MS + 1000;
+    // The minute cron while nothing consumes the queue.
+    for (let at = start; at < start + WEBHOOK_SWEEP_GRACE_MS; at += 60_000) {
+      await sweepWebhooks(h.env, at);
+      expect(mine()).toBe(1);
+    }
+    // That message never arrived: the next one does, and still finds the delivery due.
+    const later = start + WEBHOOK_SWEEP_GRACE_MS;
+    await sweepWebhooks(h.env, later);
+    expect(mine()).toBe(2);
+    expect(await deliverWebhook(h.env, id, later)).toBe('succeeded');
+    await sweepWebhooks(h.env, later + 2 * WEBHOOK_SWEEP_GRACE_MS);
+    expect(mine()).toBe(2);
+  });
+
+  it('finds overdue deliveries by index', async () => {
+    const plan = await planOf(
+      (db) => sweepWebhooks({ ...harness().env, DB: db }, Date.now()),
+      'UPDATE webhook_deliveries SET next_attempt_at = ?2',
+    );
+    expect(plan).toContain('webhook_deliveries_open');
+    expect(plan).not.toMatch(/SCAN webhook_deliveries(?! USING)/);
   });
 
   it('prunes finished deliveries and passed outbox rows after 30 days', async () => {

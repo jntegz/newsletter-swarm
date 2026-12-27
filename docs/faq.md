@@ -201,7 +201,7 @@ The dry run writes nothing. Press **Change the mapping** on the review step and 
 
 ### A segment says "Pending" or "updating"
 
-Its count is being worked out again after subscriber data changed. It normally takes less than a minute. If a segment stays that way, it is picked up again by itself within about a quarter of an hour.
+Its count is being worked out again after subscriber data changed. That normally takes up to about 5 minutes: Swarm waits a little, so that a run of changes is counted once. Sends don't wait for it, because they work out who matches when they go out. To have it counted at once, open the segment and choose **Refresh now**. If a segment stays that way, it is picked up again by itself within about a quarter of an hour.
 
 ### Why did a subscriber stop getting my emails?
 
@@ -262,6 +262,8 @@ pnpm swarm update
 It fetches the latest version, applies database changes, and deploys everything, without questions. Your settings and feature choices are kept. Read `CHANGELOG.md` first for anything that needs a manual step. Details: [Self-hosting](self-hosting.md#update-pnpm-swarm-update).
 
 Afterwards, `pnpm swarm doctor` checks that everything is healthy.
+
+Nobody has to close the dashboard first. A tab that was open during the update reloads once by itself when it needs a page that changed.
 
 ### What do I need to back up?
 

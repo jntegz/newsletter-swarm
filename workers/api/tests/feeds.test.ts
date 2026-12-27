@@ -535,7 +535,6 @@ describe('a turned-off send source', () => {
     )
       .bind(newId('featureFlag'), key, workspaceId)
       .run();
-    await env.CACHE.delete(`flags:v1:${workspaceId}:-`);
   }
 
   /** A legacy (handshake-era) MCP tool call, which needs no per-request metadata. */

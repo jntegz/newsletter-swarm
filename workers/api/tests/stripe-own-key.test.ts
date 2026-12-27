@@ -7,11 +7,14 @@ import { parseKeyring } from '@swarm/tokens';
 import { createDownVault, useVaultForTests, vaultClient, vaultFetch } from '@swarm/vault';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { useStripeKeyFetchForTests } from '../src/routes/payments';
-import { call, createChannel, seatAs, signIn } from './helpers';
+import { call, createChannel, freshFactor, seatAs, signIn as signInPlain } from './helpers';
 import { installFakeVault, useVaultProviderFetch } from './vault-fetch';
 import { data, enableFlag, errorCode, freshStripe } from './money-helpers';
 
 const KEY = 'rk_test_0123456789abcd';
+/** Signed in with a second factor just proved: payment accounts need one (step-up.test.ts). */
+const signIn = async () => freshFactor(await signInPlain());
+
 const keyPath = (id: string) => `/api/v1/channels/${id}/payments/stripe-key`;
 const hook = (id: string) => `/api/v1/stripe/webhook/${id}`;
 
@@ -97,7 +100,7 @@ describe('adding a restricted key', () => {
   it('only an owner removes it, and removing forgets the key and secret', async () => {
     const { owner, channel } = await setUp();
     await data(await put(owner.cookie, channel.id));
-    const admin = await seatAs(owner.workspaceId, 'admin');
+    const admin = await freshFactor(await seatAs(owner.workspaceId, 'admin'));
     const path = `/api/v1/channels/${channel.id}/payments/disconnect`;
     expect((await call('POST', path, { cookie: admin.cookie })).status).toBe(403);
     await data(await call('POST', path, { cookie: owner.cookie }));

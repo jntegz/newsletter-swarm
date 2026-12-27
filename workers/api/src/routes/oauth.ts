@@ -45,6 +45,7 @@ import { isLocal } from '../env';
 import { requireAuth, requireWorkspace } from '../lib/access';
 import { createRouter, env, type AppContext } from '../lib/context';
 import { randomToken } from '../lib/crypto';
+import { loadFactors, requireFreshFactor } from '../lib/mfa';
 import { loadClientDocument } from '../lib/oauthClients';
 import { errors, jsonBody, ok } from '../lib/openapi';
 import { audit } from '../lib/site';
@@ -408,7 +409,7 @@ oauth.openapi(
     tags: ['OAuth'],
     summary: 'Allow or deny an app',
     description:
-      'Allow needs the admin role on the chosen workspace and creates a grant with a single-use code (60 seconds); the workspace’s other owners and admins are emailed the app, its scopes and where to revoke it. Either way the answer is the URL to send the browser to.',
+      'Allow needs the admin role on the chosen workspace and creates a grant with a single-use code (60 seconds); the workspace’s other owners and admins are emailed the app, its scopes and where to revoke it. It needs a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one). Deny needs none of that. Either way the answer is the URL to send the browser to.',
     request: { body: jsonBody(ConsentDecisionSchema) },
     responses: {
       200: ok(ConsentResultSchema, 'Where to go next'),
@@ -438,6 +439,8 @@ oauth.openapi(
       ]);
     }
     const access = await requireWorkspace(c, input.workspaceId, 'admin');
+    // The grant outlives this session, like an API key: a taken session alone can't make one.
+    requireFreshFactor(access.auth, await loadFactors(env(c), access.auth.operatorId));
     const db = env(c).DB;
     if (
       checked.resource === 'v2' &&

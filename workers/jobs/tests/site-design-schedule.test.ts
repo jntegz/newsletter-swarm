@@ -52,7 +52,6 @@ async function seed(options: { flag?: boolean; live?: SiteDesign } = {}) {
     )
       .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channelId)
       .run();
-    await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
   }
   const live = options.live ? JSON.stringify(options.live) : null;
   // The draft as it is now: a later edit than the snapshot.

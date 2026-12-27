@@ -365,6 +365,7 @@ export async function makeAdmin(workspaceId: string, email: string) {
 interface RunRow {
   id: string;
   flow_id: string;
+  member_id: string;
   version: number;
   status: string;
   exit_reason: string | null;

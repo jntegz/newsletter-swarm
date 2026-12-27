@@ -9,6 +9,7 @@ import {
   dropExpiredFiles,
   dueRuns,
   emailCheckFile,
+  enqueueChannelCircleRefresh,
   jobQueue,
   loadRun,
   memberCandidates,
@@ -116,6 +117,10 @@ export async function checkAddedAddresses(
   // never sent to the vendor.
   const result = await runBackgroundChecks({ db: env.DB, env, debounce: deps.debounce }, input);
   if (result.failed) log.info('some added addresses were not checked', { ...result });
+  // The answer, and the tag a rule may add with it, can move someone in or out of a segment.
+  if (result.checked) {
+    await enqueueChannelCircleRefresh(env.DB, jobQueue(env.JOBS_QUEUE), input.channelId);
+  }
 }
 
 const ids = (message: { workspaceId: string; channelId: string }) => ({

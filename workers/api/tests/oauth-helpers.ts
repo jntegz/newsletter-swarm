@@ -3,7 +3,7 @@ import { SELF, env } from 'cloudflare:test';
 import type { ApiScope, OAuthAppWithSecret, Plan } from '@swarm/domain';
 import { base64UrlEncode } from '@swarm/tokens';
 import { expect } from 'vitest';
-import { call, json, type Session } from './helpers';
+import { call, freshFactor, json, type Session } from './helpers';
 
 export const REDIRECT = 'https://app.example/callback';
 /** APP_ORIGIN in the test config; resource indicators name it. */
@@ -26,6 +26,8 @@ export async function createApp(
     name?: string;
   },
 ): Promise<OAuthAppWithSecret> {
+  // Registering an app needs a fresh factor of the operator's own.
+  await freshFactor(s);
   const res = await call('POST', `/api/v1/workspaces/${s.workspaceId}/oauth-apps`, {
     cookie: s.cookie,
     body: { name: 'Sync tool', clientType: 'public', redirectUris: [REDIRECT], ...body },
@@ -81,6 +83,8 @@ export async function consent(
   input: AuthorizeInput,
   extra: { decision?: 'allow' | 'deny'; workspaceId?: string; channelIds?: string[] | null } = {},
 ): Promise<URL> {
+  // So does allowing one; denying doesn't.
+  if (extra.decision !== 'deny') await freshFactor(s);
   const res = await call('POST', '/api/v1/oauth/consent', {
     cookie: s.cookie,
     body: {

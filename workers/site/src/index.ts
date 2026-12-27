@@ -3,7 +3,8 @@
 //
 // Order of work for a site request:
 //   1. headers: the shared runtime's security headers, then the site's (edge/headers.ts)
-//   2. tenant: resolve the Channel from Host; unknown hosts get a 404, apex domains a redirect
+//   2. tenant: resolve the Channel from Host, with its redirect for this path and its Bot Rules in
+//      the same query; unknown hosts get a 404, apex domains a redirect
 //   3. edge: redirects, Bot Rules, reader session and entitlement, verified crawlers, the edge
 //      HTML cache and analytics (middleware/edge.ts)
 //   4. routes: /_swarm/* system routes (reader sign-in, checkout, portal, gifts), the plans page,
@@ -16,6 +17,7 @@ import type { SiteBindings } from './context';
 import { keepRouteHeaders, siteHeaders } from './edge/headers';
 import { cardBackground, parseVariant, serveMedia } from './edge/images';
 import { parseSiteEnv, type SiteEnv } from './env';
+import { redirectPaths } from './edge/redirects';
 import { createEdge, type EdgeDeps } from './middleware/edge';
 import { askPages } from './routes/ask';
 import { checkoutRoutes, type PaymentDeps } from './routes/checkout';
@@ -147,7 +149,7 @@ export function createSite(
     c.set('crawlerFullAccess', false);
     c.set('variants', {});
     const url = new URL(c.req.url);
-    const resolution = await resolveHost(env, url.host);
+    const resolution = await resolveHost(env, url.host, redirectPaths(c.req.method, url));
     if (resolution.kind === 'redirect') {
       return c.redirect(`${resolution.location}${url.pathname}${url.search}`, 301);
     }
@@ -159,6 +161,7 @@ export function createSite(
       );
     }
     c.set('channel', resolution.channel);
+    c.set('redirect', resolution.redirect);
     await next();
   });
 

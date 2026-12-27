@@ -18,6 +18,7 @@ declare global {
       MEMBER_KEYS: string;
       LINK_LEGACY_CUTOFF: string;
       TEST_LINK_KEYS: string;
+      TEST_FIELD_KEYS: string;
       TEST_MIGRATIONS: D1Migration[];
     }
   }

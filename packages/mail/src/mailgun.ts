@@ -11,7 +11,7 @@
  * - Open and click tracking are off on every message: Swarm tracks them itself.
  * - The API key must be the account's primary key. Domain sending keys can't manage domains.
  */
-import { IdentityExistsError, MailProviderError, retryAfterSeconds } from './errors';
+import { askProvider, IdentityExistsError, MailProviderError, retryAfterSeconds } from './errors';
 import { formatAddress, type MailAdapter, type OutgoingMail, type SentMail } from './index';
 import { resendRecordName } from './resend';
 import {
@@ -34,6 +34,7 @@ interface MailgunConfig {
   fetch?: typeof fetch;
   /** Tests only. */
   baseUrl?: string;
+  timeoutMs?: number;
 }
 
 export class MailgunError extends MailProviderError {
@@ -131,12 +132,16 @@ export class MailgunClient implements DomainIdentities {
   }
 
   private async request<T>(method: string, path: string, form?: FormData): Promise<T> {
-    const res = await this.fetcher(`${this.base}${path}`, {
-      method,
-      headers: { authorization: `Basic ${btoa(`api:${this.config.apiKey}`)}` },
-      body: form ?? null,
-    });
-    const text = await res.text();
+    const { res, text } = await askProvider(
+      this.fetcher,
+      `${this.base}${path}`,
+      {
+        method,
+        headers: { authorization: `Basic ${btoa(`api:${this.config.apiKey}`)}` },
+        body: form ?? null,
+      },
+      this.config.timeoutMs,
+    );
     if (!res.ok) {
       let message = text.slice(0, 300) || `Mailgun answered ${res.status}`;
       try {

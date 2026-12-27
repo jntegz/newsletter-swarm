@@ -158,6 +158,8 @@ const TABLES: Record<string, 'member' | 'none'> = {
   audit_verification_passes: 'none',
   mailgun_webhook_tokens: 'none',
   svix_webhook_ids: 'none',
+  // How many Direct Sends a workspace made each day (0161): counts only.
+  direct_send_days: 'none',
   oauth_apps: 'none',
   oauth_grants: 'none',
   oauth_tokens: 'none',

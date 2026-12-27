@@ -100,7 +100,7 @@ function BroadcastDetail({
   const live = LIVE.has(broadcast.status);
   const streaming = useLiveBroadcast(broadcast.id, live);
   useEffect(() => onStreaming(streaming), [onStreaming, streaming]);
-  const stats = useQuery(broadcastStatsQuery(broadcast.id, live));
+  const stats = useQuery(broadcastStatsQuery(broadcast.id, live && !broadcast.waiting));
   const channel = useQuery(channelQuery(broadcast.channelId));
   const cancel = useCancelBroadcast(broadcast.id);
   const resend = useResendUnopened(broadcast.id);
@@ -115,6 +115,11 @@ function BroadcastDetail({
   const canCancel = live && ['editor', 'admin', 'owner'].includes(channel.data?.role ?? 'viewer');
   const canResume = live && ['admin', 'owner'].includes(channel.data?.role ?? 'viewer');
   const waiting = broadcast.waiting ? waitCopy(broadcast.waiting) : null;
+  const updates = streaming
+    ? 'Progress updates live.'
+    : waiting
+      ? 'Progress updates every minute.'
+      : 'Progress updates every few seconds.';
   const handled = broadcast.sentCount + broadcast.failedCount;
   const progress = broadcast.recipientCount ? handled / broadcast.recipientCount : 0;
   // A send in progress shows in the tab, so it can be followed from another one.
@@ -173,8 +178,8 @@ function BroadcastDetail({
           description={
             live
               ? broadcast.status === 'queued'
-                ? `Working out who receives this. ${streaming ? 'Progress updates live.' : 'Progress updates every few seconds.'}`
-                : `${broadcast.bestTime?.personal ? 'Readers get this at their best time, for up to 24 hours from the start.' : 'Messages go out in batches within the warm-up limits.'} ${streaming ? 'Progress updates live.' : 'Progress updates every few seconds.'}`
+                ? `Working out who receives this. ${updates}`
+                : `${broadcast.bestTime?.personal ? 'Readers get this at their best time, for up to 24 hours from the start.' : 'Messages go out in batches within the warm-up limits.'} ${updates}`
               : broadcast.completedAt
                 ? `Finished ${formatDateTime(broadcast.completedAt)}.`
                 : undefined

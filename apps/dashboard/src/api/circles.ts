@@ -39,6 +39,19 @@ export const isEvaluating = (circle: Pick<Circle, 'status'>) =>
   circle.status === 'pending' || circle.status === 'refreshing';
 
 const POLL_MS = 2000;
+const SLOW_POLL_MS = 30_000;
+
+/**
+ * The next look at a segment being evaluated. A refresh asked for here is done in seconds, but
+ * one that follows a change of subscribers waits a few minutes for more changes, so after the
+ * first minute it is looked at slowly.
+ */
+function evaluationInterval(circles: Pick<Circle, 'status' | 'updatedAt'>[], quick: number) {
+  const evaluating = circles.filter(isEvaluating);
+  if (!evaluating.length) return false;
+  const recent = evaluating.some((c) => Date.now() - Date.parse(c.updatedAt) < 60_000);
+  return recent ? quick : SLOW_POLL_MS;
+}
 
 export const circlesQuery = (channelId: string, cursor: string | null) =>
   queryOptions({
@@ -51,7 +64,7 @@ export const circlesQuery = (channelId: string, cursor: string | null) =>
         signal,
       );
     },
-    refetchInterval: (query) => (query.state.data?.items.some(isEvaluating) ? POLL_MS * 2 : false),
+    refetchInterval: ({ state: { data } }) => evaluationInterval(data?.items ?? [], POLL_MS * 2),
   });
 
 /** Every Circle in the Channel (up to 1,000), for pickers. */
@@ -81,8 +94,7 @@ export const circleQuery = (id: string) =>
   queryOptions({
     queryKey: circleKeys.circle(id),
     queryFn: ({ signal }) => api.get<Circle>(`/api/v1/circles/${id}`, signal),
-    refetchInterval: (query) =>
-      query.state.data && isEvaluating(query.state.data) ? POLL_MS : false,
+    refetchInterval: ({ state: { data } }) => evaluationInterval(data ? [data] : [], POLL_MS),
   });
 
 export const circleMembersQuery = (id: string, evaluatedAt: string | null, cursor: string | null) =>

@@ -15,7 +15,6 @@ async function enableFlag(ch: SeededChannel, key: string) {
   )
     .bind(newId('featureFlag'), key, ch.channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${ch.workspaceId}:${ch.channelId}`);
 }
 
 async function seedDispatch(
@@ -280,5 +279,40 @@ describe('Smart Prompts on the site', () => {
     });
     expect(cross.headers.get('set-cookie')).toBeNull();
     expect(cross.headers.get('location')).toBe('/');
+  });
+
+  it('keeps the dismissal for its cooldown only, then uses the page cache again', async () => {
+    const ch = await seedChannel();
+    await enableFlag(ch, 'smart_prompts');
+    await seedDispatch(ch, 'cooled', [p('Body')]);
+    const short = await seedPrompt(ch, { trigger: 'dispatch_end', cooldownDays: 2 }, 'Short one');
+    const long = await seedPrompt(ch, { trigger: 'scroll', value: 10, cooldownDays: 30 }, 'Long');
+    const dismiss = async (id: string, cookie?: string) => {
+      const res = await postForm(
+        `${ch.origin}/_swarm/prompt/dismiss`,
+        ch.origin,
+        { id, return: '/p/cooled' },
+        cookie,
+      );
+      const header = res.headers.get('set-cookie') ?? '';
+      return {
+        cookie: /(swarm_prompts=[^;]+)/.exec(header)![1]!,
+        days: Number(/Max-Age=(\d+)/i.exec(header)![1]) / 86_400,
+      };
+    };
+    const first = await dismiss(short);
+    expect(first.days).toBeCloseTo(2, 2);
+    // The longest cooldown decides, whichever was dismissed last.
+    const both = await dismiss(long, first.cookie);
+    expect(both.days).toBeCloseTo(30, 2);
+    expect((await dismiss(short, both.cookie)).days).toBeCloseTo(30, 2);
+
+    const cacheState = async (cookie: string) =>
+      (await get(`${ch.origin}/p/cooled`, { headers: { cookie } })).headers.get('x-swarm-cache');
+    expect(await cacheState(both.cookie)).toBeNull();
+    // A cookie whose cooldowns are over (an older one was kept for a year) changes nothing.
+    const over = `swarm_prompts=${short}.${Math.floor(Date.now() / 1000) - 60}`;
+    expect(await cacheState(over)).toBe('miss');
+    expect(await cacheState(over)).toBe('hit');
   });
 });

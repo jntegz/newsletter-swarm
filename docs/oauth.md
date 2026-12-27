@@ -5,7 +5,7 @@ Third-party apps act on a workspace through the public API (`/v2`) or the MCP se
 ## Who registers, who authorises
 
 - An app is **registered by one workspace** (Settings → Developers → OAuth apps, admin or owner). Registering counts against `PLAN_LIMITS.oauthApps` of that workspace (`conflict` when the count is reached).
-- An app may be **authorised by an admin or owner of any workspace**: on the consent page the operator picks one of their own workspaces where they hold admin or owner, optionally limits the app to some Channels, and reviews the scopes. Operators below admin are not offered the workspace; the API refuses them too (`403`), and a workspace they have no seat in is `404`.
+- An app may be **authorised by an admin or owner of any workspace**: on the consent page the operator picks one of their own workspaces where they hold admin or owner, optionally limits the app to some Channels, and reviews the scopes. Operators below admin are not offered the workspace; the API refuses them too (`403`), and a workspace they have no seat in is `404`. Allowing needs a second factor of their own proved in the last 10 minutes; the page asks for it. Denying doesn't.
 - The consent page names the workspace that registered the app. Any admin can register an app under any name, so that is not a check: only an app whose App Directory listing platform staff approved (`docs/app-directory.md`) is marked **Verified** (`verified: true` in `GET /api/v1/oauth/consent`); every other registered app says Swarm has not reviewed it. A change to the app's name, redirect URIs or homepage, or a wider scope, returns its listing to draft, so the pill only ever describes what staff reviewed. The homepage, which the page links to, must be https (http on a loopback host only in development).
 - The resulting **grant** belongs to the authorising workspace. Its tokens carry that workspace's plan, never the registering workspace's.
 - A grant stays live only while the operator who consented keeps admin or owner in that workspace. Demote or remove them and every token of the grant answers `401`.
@@ -22,6 +22,7 @@ Third-party apps act on a workspace through the public API (`/v2`) or the MCP se
 
 - The client id is `swc_` + 24 base62 characters. A confidential secret is `swcs_` + 40 base62 characters, returned once (on create and on `rotate-secret`); only its SHA-256 is stored. Rotation replaces the secret immediately; issued tokens keep working.
 - `DELETE …/oauth-apps/{appId}` revokes the app: every grant and token of it, in every workspace, stops working.
+- Registering an app, changing its redirect URIs or scopes and rotating its secret need a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one).
 - Registration, edits, rotations and revocations are audited (`oauth_app.*`).
 
 ## The flow

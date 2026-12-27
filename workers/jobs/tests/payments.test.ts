@@ -1,10 +1,18 @@
 import { env } from 'cloudflare:test';
 import { sha256Hex } from '@swarm/db';
 import { newId } from '@swarm/domain';
-import { entitledLevel, recomputeEntitlement, runPaymentsLifecycle } from '@swarm/engine';
+import {
+  DevStripe,
+  entitledLevel,
+  reconcilePayPal,
+  recomputeEntitlement,
+  runPaymentsLifecycle,
+  type StripeParams,
+  type StripeRequestOptions,
+} from '@swarm/engine';
 import { describe, expect, it } from 'vitest';
 import { runScheduled } from '../src/index';
-import { addMember, jobsEnv, seedChannel } from './helpers';
+import { addMember, jobsEnv, planOf, seedChannel } from './helpers';
 
 const DAY = 86_400_000;
 
@@ -185,5 +193,332 @@ describe('Gift Pass reminders (5-minute cron)', () => {
       .bind(id)
       .first<{ expiry_reminded_at: number | null }>();
     expect(row?.expiry_reminded_at).toBeNull();
+  });
+});
+
+/** Stripe with the subscriptions a test put there: what each is on, and which refuse to change. */
+class SubscriptionStripe extends DevStripe {
+  readonly prices = new Map<string, string>();
+  readonly refuses = new Set<string>();
+  override async request<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    params: StripeParams = {},
+    options: StripeRequestOptions = {},
+  ): Promise<T> {
+    const id = /^\/v1\/subscriptions\/(sub_[A-Za-z0-9_]+)$/.exec(path)?.[1];
+    if (!id) return super.request<T>(method, path, params, options);
+    this.calls.push({ method, path, params, options });
+    if (method === 'POST') {
+      if (this.refuses.has(id)) throw new Error('Stripe answered 402');
+      this.prices.set(id, (params.items as { price: string }[])[0]!.price);
+    }
+    return {
+      id,
+      status: 'active',
+      items: { data: [{ id: `si_${id}`, price: { id: this.prices.get(id) } }] },
+    } as T;
+  }
+  moves = () => this.calls.filter((call) => call.method === 'POST').length;
+}
+
+describe('scheduled price changes', () => {
+  const MIN = 60_000;
+  const rand = () => crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+
+  async function plan(now: number) {
+    const { channelId, workspaceId } = await seedChannel();
+    const levelId = newId('membershipLevel', now);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO stripe_accounts (channel_id, workspace_id, stripe_account_id, charges_enabled, connected_at, updated_at)
+         VALUES (?1, ?2, ?3, 1, ?4, ?4)`,
+      ).bind(channelId, workspaceId, `acct_${rand()}`, now),
+      env.DB.prepare(
+        `INSERT INTO membership_levels (id, channel_id, name, created_at, updated_at) VALUES (?1, ?2, 'Supporter', ?3, ?3)`,
+      ).bind(levelId, channelId, now),
+    ]);
+    const stripe = new SubscriptionStripe();
+    /** As the API writes it: scheduled when `at` is given, active at once when it isn't. */
+    const price = async (
+      amount: number,
+      options: { created?: number; at?: number; existing?: string } = {},
+    ) => {
+      const id = newId('levelPrice', now);
+      await env.DB.prepare(
+        `INSERT INTO level_prices (id, level_id, channel_id, interval, currency, amount, status, effective_at, existing, stripe_price_id, created_at)
+         VALUES (?1, ?2, ?3, 'month', 'usd', ?4, ?5, ?6, ?7, ?8, ?9)`,
+      )
+        .bind(
+          id,
+          levelId,
+          channelId,
+          amount,
+          options.at ? 'scheduled' : 'active',
+          options.at ?? null,
+          options.existing ?? 'grandfather',
+          `price_${id}`,
+          options.created ?? now,
+        )
+        .run();
+      return id;
+    };
+    const subscriber = async (priceId: string) => {
+      const memberId = await addMember(channelId, `sub-${rand()}@example.com`);
+      const id = `sub_${rand()}`;
+      await env.DB.prepare(
+        `INSERT INTO member_subscriptions (id, channel_id, member_id, level_id, price_id, source, status, stripe_subscription_id,
+                interval, currency, amount, current_period_end, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'stripe', 'active', ?6, 'month', 'usd', 500, ?7, ?8, ?8)`,
+      )
+        .bind(
+          newId('memberSubscription', now),
+          channelId,
+          memberId,
+          levelId,
+          priceId,
+          id,
+          now + 30 * DAY,
+          now,
+        )
+        .run();
+      stripe.prices.set(id, `price_${priceId}`);
+      return id;
+    };
+    const priceOf = async (id: string) =>
+      (
+        await env.DB.prepare(
+          'SELECT price_id FROM member_subscriptions WHERE stripe_subscription_id = ?1',
+        )
+          .bind(id)
+          .first<{ price_id: string }>()
+      )?.price_id;
+    const tick = (at: number) => runPaymentsLifecycle(env.DB, stripe, at);
+    return { channelId, levelId, stripe, price, subscriber, priceOf, tick };
+  }
+
+  it('tries a subscription that failed to move again, an hour later', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    const old = await p.price(500);
+    const moves = await p.subscriber(old);
+    const fails = await p.subscriber(old);
+    const next = await p.price(700, { at: now + DAY, existing: 'migrate' });
+    p.stripe.refuses.add(fails);
+
+    const due = now + DAY + MIN;
+    const first = await p.tick(due);
+    expect(first).toMatchObject({ pricesPromoted: 1, migrated: 1, migrationFailures: 1 });
+    expect(await p.priceOf(moves)).toBe(next);
+    expect(await p.priceOf(fails)).toBe(old);
+
+    // Not on every run: one that can never move would take a place in each.
+    const tried = p.stripe.moves();
+    await p.tick(due + 5 * MIN);
+    expect(p.stripe.moves()).toBe(tried);
+
+    p.stripe.refuses.clear();
+    expect(await p.tick(due + 61 * MIN)).toMatchObject({ migrated: 1, migrationFailures: 0 });
+    expect(await p.priceOf(fails)).toBe(next);
+    expect(p.stripe.prices.get(fails)).toBe(`price_${next}`);
+    // Stripe repeats a stored failure for the same idempotency key.
+    const keys = p.stripe.calls
+      .filter((call) => call.method === 'POST' && call.path.endsWith(fails))
+      .map((call) => call.options.idempotencyKey);
+    expect(new Set(keys).size).toBe(2);
+    // Nothing is left to do.
+    const calls = p.stripe.calls.length;
+    await p.tick(due + 3 * DAY);
+    expect(p.stripe.calls).toHaveLength(calls);
+  });
+
+  it('moves a bounded number per run and gives every publication a turn', async () => {
+    const now = Date.now();
+    const big = await plan(now);
+    const old = await big.price(500);
+    await big.price(700, { at: now + DAY, existing: 'migrate' });
+    for (let i = 0; i < 101; i++) await big.subscriber(old);
+    const small = await plan(now);
+    const smallOld = await small.price(500);
+    const smallNext = await small.price(700, { at: now + DAY, existing: 'migrate' });
+    const one = await small.subscriber(smallOld);
+    big.stripe.prices.set(one, `price_${smallOld}`);
+
+    const first = await big.tick(now + DAY + MIN);
+    expect(first.migrated).toBe(100);
+    expect(await small.priceOf(one)).toBe(smallNext);
+    expect((await big.tick(now + DAY + 6 * MIN)).migrated).toBe(2);
+  });
+
+  it('takes a subscription straight to the newest price when both changes moved people', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    const old = await p.price(500);
+    const left = await p.subscriber(old);
+    p.stripe.refuses.add(left);
+    const middle = await p.price(700, { at: now + DAY, existing: 'migrate' });
+    await p.tick(now + DAY + MIN);
+    const onMiddle = await p.subscriber(middle);
+    const newest = await p.price(900, {
+      created: now + 2 * DAY,
+      at: now + 3 * DAY,
+      existing: 'migrate',
+    });
+    p.stripe.refuses.clear();
+    await p.tick(now + 3 * DAY + MIN);
+    expect(await p.priceOf(left)).toBe(newest);
+    expect(await p.priceOf(onMiddle)).toBe(newest);
+  });
+
+  it('leaves people alone whom a change on the way let keep their price', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    // Kept by the first change, so the second one is not theirs.
+    const old = await p.price(500);
+    const kept = await p.subscriber(old);
+    const middle = await p.price(700, { at: now + DAY });
+    await p.tick(now + DAY + MIN);
+    const onMiddle = await p.subscriber(middle);
+    const newest = await p.price(900, {
+      created: now + 2 * DAY,
+      at: now + 3 * DAY,
+      existing: 'migrate',
+    });
+    await p.tick(now + 3 * DAY + MIN);
+    expect(await p.priceOf(kept)).toBe(old);
+    expect(await p.priceOf(onMiddle)).toBe(newest);
+
+    // Left behind by a change that moved people, then a later one let everybody keep theirs.
+    const q = await plan(now);
+    const first = await q.price(500);
+    const behind = await q.subscriber(first);
+    q.stripe.refuses.add(behind);
+    await q.price(700, { at: now + DAY, existing: 'migrate' });
+    await q.tick(now + DAY + MIN);
+    await q.price(900, { created: now + 2 * DAY, at: now + 3 * DAY });
+    q.stripe.refuses.clear();
+    await q.tick(now + 3 * DAY + MIN);
+    await q.tick(now + 4 * DAY);
+    expect(await q.priceOf(behind)).toBe(first);
+  });
+
+  it('never moves people for a price that changed at once or was only taken off sale', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    const old = await p.price(500);
+    const kept = await p.subscriber(old);
+    // POST /prices without effectiveAt: existing paying Members keep theirs, whatever it says.
+    const retire = (id: string, at: number) =>
+      env.DB.prepare(`UPDATE level_prices SET status = 'retired', retired_at = ?1 WHERE id = ?2`)
+        .bind(at, id)
+        .run();
+    await retire(old, now + DAY);
+    const atOnce = await p.price(700, { created: now + DAY, existing: 'migrate' });
+    await p.tick(now + 2 * DAY);
+    expect(await p.priceOf(kept)).toBe(old);
+
+    // Taken off sale, and only later a scheduled price for the same interval.
+    const onSecond = await p.subscriber(atOnce);
+    await retire(atOnce, now + 3 * DAY);
+    await p.price(900, { created: now + 4 * DAY, at: now + 5 * DAY, existing: 'migrate' });
+    await p.tick(now + 5 * DAY + MIN);
+    expect(await p.priceOf(kept)).toBe(old);
+    expect(await p.priceOf(onSecond)).toBe(atOnce);
+    expect(p.stripe.moves()).toBe(0);
+  });
+
+  it('respects a price already changed on Stripe', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    const old = await p.price(500);
+    const next = await p.price(700, { at: now + DAY, existing: 'migrate' });
+    const elsewhere = await p.subscriber(old);
+    p.stripe.prices.set(elsewhere, 'price_their_own_choice');
+    // Moved by a run whose own write was lost.
+    const moved = await p.subscriber(old);
+    p.stripe.prices.set(moved, `price_${next}`);
+    await p.tick(now + DAY + MIN);
+    expect(p.stripe.moves()).toBe(0);
+    expect(p.stripe.prices.get(elsewhere)).toBe('price_their_own_choice');
+    expect(await p.priceOf(elsewhere)).toBe(old);
+    expect(await p.priceOf(moved)).toBe(next);
+  });
+
+  it('shows the new price on cached pages, and keeps the old one when the change is canceled', async () => {
+    const now = Date.now();
+    const p = await plan(now);
+    const old = await p.price(500);
+    const next = await p.price(700, { at: now + DAY });
+    const version = async () =>
+      (
+        await env.DB.prepare('SELECT cache_version AS v FROM site_settings WHERE channel_id = ?1')
+          .bind(p.channelId)
+          .first<{ v: number }>()
+      )?.v ?? 1;
+    const before = await version();
+    await p.tick(now);
+    expect(await version()).toBe(before);
+
+    // The operator cancels it after the run has read it as due.
+    const real = env.DB.batch.bind(env.DB);
+    let canceled = false;
+    const racing = new Proxy(env.DB, {
+      get(target, key) {
+        if (key === 'batch') {
+          return async (statements: D1PreparedStatement[]) => {
+            if (!canceled) {
+              canceled = true;
+              await env.DB.prepare(
+                `UPDATE level_prices SET status = 'retired', retired_at = ?1 WHERE id = ?2`,
+              )
+                .bind(now + DAY, next)
+                .run();
+            }
+            return real(statements);
+          };
+        }
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await runPaymentsLifecycle(racing, p.stripe, now + DAY + MIN);
+    const status = async (id: string) =>
+      (
+        await env.DB.prepare('SELECT status FROM level_prices WHERE id = ?1')
+          .bind(id)
+          .first<{ status: string }>()
+      )?.status;
+    expect(canceled).toBe(true);
+    expect(await status(old)).toBe('active');
+
+    const again = await p.price(800, { created: now + 2 * DAY, at: now + 3 * DAY });
+    const cached = await version();
+    await p.tick(now + 3 * DAY + MIN);
+    expect(await status(again)).toBe('active');
+    expect(await version()).toBeGreaterThan(cached);
+  });
+
+  it('reads its five-minute work through indexes', async () => {
+    const run = (db: D1Database) => runPaymentsLifecycle(db, new DevStripe(), Date.now());
+    const moves = await planOf(run, 'WITH RECURSIVE replaced');
+    expect(moves).toContain('member_subscriptions_by_price');
+    expect(moves).not.toMatch(/SCAN (s|p|f|t)\b/);
+    expect(await planOf(run, "source IN ('comp', 'gift') AND status = 'active'")).toContain(
+      'member_subscriptions_grant_end',
+    );
+    expect(await planOf(run, "revoke_reason = 'canceled'")).toContain(
+      'member_subscriptions_paypal_end',
+    );
+    expect(await planOf(run, 'FROM member_entitlements e')).toContain('member_entitlements_expiry');
+  });
+});
+
+describe('unfinished PayPal events', () => {
+  it('are counted through their own index', async () => {
+    const plan = await planOf(
+      (db) => reconcilePayPal(db, undefined, Date.now()),
+      'count(*) AS n FROM paypal_events',
+    );
+    expect(plan).toContain('paypal_events_unfinished');
   });
 });

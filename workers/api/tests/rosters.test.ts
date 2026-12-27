@@ -445,7 +445,6 @@ describe('Rosters: audiences', () => {
     )
       .bind(channelId)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${channelId}`);
     try {
       const refused = await audience(dispatch.id, {
         include: [],
@@ -473,7 +472,6 @@ describe('Rosters: audiences', () => {
       )
         .bind(channelId)
         .run();
-      await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${channelId}`);
     }
   });
 });

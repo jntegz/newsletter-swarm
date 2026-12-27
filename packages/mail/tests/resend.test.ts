@@ -125,7 +125,7 @@ describe('ResendMail.send', () => {
 
 describe('ResendError classes', () => {
   const send = (response: Response) =>
-    new ResendMail(fake(() => response).client, 'x.example').send({
+    new ResendMail(fake(() => response.clone()).client, 'x.example').send({
       category: 'c',
       from: { address: 'a@x.example' },
       to: 'b@y.example',

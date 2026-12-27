@@ -1,8 +1,68 @@
 import { channelAccess, roleAtLeast, workspaceRole, type ChannelAccess } from '@swarm/db';
 import type { SeatRole, SecondFactorState } from '@swarm/domain';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { ApiError } from '@swarm/runtime';
 import { env, type AppContext, type AuthContext } from './context';
+
+/** The row a path names, tied to its tenant, as the route policy read it. */
+export interface Tenant {
+  channelId: string | null;
+  workspaceId: string | null;
+  createdBy: string | null;
+}
+
+/**
+ * What one request has already read about who may do what. Several checks guard a route (its
+ * declared policy, then its handler's own), and each would ask the same questions again. Keyed by
+ * the request's own AuthContext, so nothing is ever shared between requests, and only answers that
+ * grant something are kept.
+ */
+const answered = new WeakMap<
+  AuthContext,
+  {
+    channels: Map<string, ChannelAccess>;
+    roles: Map<string, SeatRole>;
+    rows: Map<string, Tenant>;
+  }
+>();
+
+function answersOf(auth: AuthContext) {
+  let answers = answered.get(auth);
+  if (!answers) {
+    answers = { channels: new Map(), roles: new Map(), rows: new Map() };
+    answered.set(auth, answers);
+  }
+  return answers;
+}
+
+/** channelAccess for this request's operator. */
+export async function accessTo(
+  c: AppContext,
+  auth: AuthContext,
+  channelId: string,
+): Promise<ChannelAccess | null> {
+  const { channels } = answersOf(auth);
+  const access =
+    channels.get(channelId) ?? (await channelAccess(env(c).DB, auth.operatorId, channelId));
+  if (access) channels.set(channelId, access);
+  return access;
+}
+
+/** workspaceRole for this request's operator. */
+export async function roleIn(
+  c: AppContext,
+  auth: AuthContext,
+  workspaceId: string,
+): Promise<SeatRole | null> {
+  const { roles } = answersOf(auth);
+  const role =
+    roles.get(workspaceId) ?? (await workspaceRole(env(c).DB, auth.operatorId, workspaceId));
+  if (role) roles.set(workspaceId, role);
+  return role;
+}
+
+/** The tenant of a row this request has read already, and how to remember one. */
+export const tenantRows = (auth: AuthContext) => answersOf(auth).rows;
 
 /**
  * A signed-in session that has finished sign-in, second factor included. A session that still
@@ -38,7 +98,7 @@ export function requireSignedIn(
 /** The sso flag, at platform scope: sign-in happens before any workspace is known. */
 export async function ssoEnabled(c: AppContext): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('sso', {});
+  return cachedFlags(e).enabled('sso', {});
 }
 
 /**
@@ -85,7 +145,7 @@ export async function requireWorkspace(
   minimum: SeatRole,
 ): Promise<{ workspaceId: string; role: SeatRole; auth: AuthContext }> {
   const auth = requireAuth(c);
-  const role = await workspaceRole(env(c).DB, auth.operatorId, workspaceId);
+  const role = await roleIn(c, auth, workspaceId);
   if (!role) throw new ApiError('not_found', 'Workspace not found.');
   await checkSessionReach(c, auth, workspaceId, role);
   if (!roleAtLeast(role, minimum)) {
@@ -101,12 +161,12 @@ export async function requireChannel(
   options: { allowDeleted?: boolean } = {},
 ): Promise<ChannelAccess & { auth: AuthContext }> {
   const auth = requireAuth(c);
-  const access = await channelAccess(env(c).DB, auth.operatorId, channelId);
+  const access = await accessTo(c, auth, channelId);
   if (!access || (access.deleted && !options.allowDeleted)) {
     throw new ApiError('not_found', 'Publication not found.');
   }
   if (auth.ssoBlockedWorkspaceId === access.workspaceId || auth.ssoWorkspaceId !== null) {
-    const seat = await workspaceRole(env(c).DB, auth.operatorId, access.workspaceId);
+    const seat = await roleIn(c, auth, access.workspaceId);
     await checkSessionReach(c, auth, access.workspaceId, seat ?? access.role);
   }
   if (!roleAtLeast(access.role, minimum)) {

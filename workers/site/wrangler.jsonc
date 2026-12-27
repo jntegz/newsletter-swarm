@@ -20,7 +20,9 @@
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": {
     "ENVIRONMENT": "development",
     // Links are signed per family (docs/security.md "Keys"). Locally there are no old links to

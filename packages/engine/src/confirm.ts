@@ -15,6 +15,7 @@
  * sign-up, `unsubscribed` for a returning one. Both are single conditional UPDATEs inside one
  * batch, so a replayed or raced confirm changes nothing.
  */
+import { retryRead } from '@swarm/db';
 import { canTransition, type MemberStatus } from '@swarm/domain';
 import { unsubscribeHeaders, type MailAdapter, type OutgoingMail } from '@swarm/mail';
 import { base64UrlEncode } from '@swarm/tokens';
@@ -39,6 +40,13 @@ export const REMINDER_AFTER_MS = 48 * 60 * 60 * 1000;
 /** A confirmation is resent at most this often, and at most MAX_SENDS times per request. */
 export const RESEND_INTERVAL_MS = 10 * 60 * 1000;
 export const MAX_SENDS = 5;
+const HOUR_MS = 60 * 60 * 1000;
+/**
+ * How soon the cron tries a failed confirmation or reminder again, by the number of sends tried so
+ * far (the last one from there on). After MAX_SENDS tries it isn't put back, so an address no
+ * provider accepts stops there.
+ */
+const RETRY_AFTER_MS = [0, HOUR_MS, 4 * HOUR_MS, 12 * HOUR_MS];
 /** New confirm requests per Member per day. */
 const MAX_REQUESTS_PER_DAY = 3;
 
@@ -352,10 +360,52 @@ async function confirmationMail(
 
 export type SendConfirmationResult = 'sent' | 'rate_limited' | 'skipped';
 
+/** The confirmation was recorded but its email wasn't sent. The cron tries it again. */
+export class ConfirmationMailError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'ConfirmationMailError';
+  }
+}
+
+/**
+ * Puts a request back after a send that failed: `last_sent_at` moves to where the cron finds the
+ * request due once the wait for its number of tries is over (sendGentleReminders), and a visitor
+ * who tries again isn't told to wait for mail that never came. A value before `created_at`, which
+ * no send that worked can have, marks the confirmation itself as still to be sent. The try stays
+ * counted in `sent_count`: a failure can be a delivery whose answer was lost, so the caps on what
+ * one address can get hold whatever the provider says.
+ *
+ * Only the try made at `now` is put back, so running this twice, or after someone else sent it,
+ * changes nothing. That is why a lost connection can simply be tried again.
+ */
+async function putBack(
+  db: D1Database,
+  requestId: string,
+  now: number,
+  what: 'confirmation' | 'reminder',
+): Promise<void> {
+  const waits = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i + 1} THEN ${ms}`).join(' ');
+  const due = (tries: string) =>
+    `?1 - ${REMINDER_AFTER_MS} + CASE ${tries} ${waits} ELSE ${RETRY_AFTER_MS.at(-1)} END`;
+  const statement =
+    what === 'confirmation'
+      ? `UPDATE confirm_requests
+            SET last_sent_at = min(${due('sent_count')}, created_at - 1), reminded_at = NULL
+          WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`
+      : `UPDATE confirm_requests
+            SET last_sent_at = ${due('sent_count + 1')}, reminded_at = NULL, sent_count = sent_count + 1
+          WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`;
+  await retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).run());
+}
+
 /**
  * Sends (or resends) a confirmation. Reuses the Member's open request of the same kind, so every
  * link sent for it confirms the same request. Rate limited per request and per Member per day.
  * Skips Members not in the status the kind confirms from, and suppressed addresses.
+ *
+ * Throws when the email can't be sent (ConfirmationMailError), with the request put back for the
+ * cron and for another try.
  */
 export async function sendConfirmation(
   deps: AudienceDeps,
@@ -377,48 +427,62 @@ export async function sendConfirmation(
     input.kind,
     now,
   );
-  let requestId: string;
-  if (open) {
-    if (open.sent_count >= MAX_SENDS || open.last_sent_at > now - RESEND_INTERVAL_MS) {
-      return 'rate_limited';
-    }
-    // Conditional on the last send, so two racing resends mail once.
-    const claimed = await first(
-      db,
-      `UPDATE confirm_requests SET sent_count = sent_count + 1, last_sent_at = ?1, expires_at = ?2
-        WHERE id = ?3 AND last_sent_at = ?4 RETURNING id`,
-      now,
-      expiresAt,
-      open.id,
-      open.last_sent_at,
-    );
-    if (!claimed) return 'rate_limited';
-    requestId = open.id;
-  } else {
-    const today = await first<{ n: number }>(
-      db,
-      'SELECT count(*) AS n FROM confirm_requests WHERE member_id = ?1 AND created_at > ?2',
-      input.memberId,
-      now - DAY_SECONDS * 1000,
-    );
-    if ((today?.n ?? 0) >= MAX_REQUESTS_PER_DAY) return 'rate_limited';
-    requestId = newIdFor('confirmRequest', now);
-    await run(
-      db,
-      `INSERT INTO confirm_requests (id, member_id, channel_id, form_id, kind, sent_count, last_sent_at, expires_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?6)`,
-      requestId,
-      input.memberId,
-      row.channel_id,
-      input.formId ?? null,
-      input.kind,
-      now,
-      expiresAt,
-    );
+  if (open && (open.sent_count >= MAX_SENDS || open.last_sent_at > now - RESEND_INTERVAL_MS)) {
+    return 'rate_limited';
   }
-  await deps.mail.send(
-    await confirmationMail(deps, row, { requestId, kind: input.kind, reminder: false, expiresAt }),
-  );
+  const requestId = open?.id ?? newIdFor('confirmRequest', now);
+  try {
+    // Both are conditional, on the last send or on there being no open request yet, so racing
+    // sign-ups of one address mail once.
+    const claimed = open
+      ? await first(
+          db,
+          `UPDATE confirm_requests SET sent_count = sent_count + 1, last_sent_at = ?1, expires_at = ?2
+            WHERE id = ?3 AND last_sent_at = ?4 RETURNING id`,
+          now,
+          expiresAt,
+          open.id,
+          open.last_sent_at,
+        )
+      : await first(
+          db,
+          `INSERT INTO confirm_requests (id, member_id, channel_id, form_id, kind, sent_count, last_sent_at, expires_at, created_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?6
+            WHERE NOT EXISTS (SELECT 1 FROM confirm_requests
+                               WHERE member_id = ?2 AND kind = ?5 AND confirmed_at IS NULL AND expires_at > ?6)
+              AND (SELECT count(*) FROM confirm_requests WHERE member_id = ?2 AND created_at > ?8) < ?9
+           RETURNING id`,
+          requestId,
+          input.memberId,
+          row.channel_id,
+          input.formId ?? null,
+          input.kind,
+          now,
+          expiresAt,
+          now - DAY_SECONDS * 1000,
+          MAX_REQUESTS_PER_DAY,
+        );
+    if (!claimed) return 'rate_limited';
+  } catch (error) {
+    // The write can have gone through with only its answer lost. Without this, whoever runs the
+    // sign-up again would find a request sent a moment ago and send nothing.
+    await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
+    throw error;
+  }
+  try {
+    await deps.mail.send(
+      await confirmationMail(deps, row, {
+        requestId,
+        kind: input.kind,
+        reminder: false,
+        expiresAt,
+      }),
+    );
+  } catch (error) {
+    // Should this fail as well, the reminder still goes out REMINDER_AFTER_MS from now.
+    await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
+    throw new ConfirmationMailError(error);
+  }
   return 'sent';
 }
 
@@ -597,36 +661,84 @@ export async function leaveBeforeConfirming(
 // ---- Gentle Reminders -------------------------------------------------------------------------
 
 /**
- * Sends one reminder for each open sign-up request whose last send was REMINDER_AFTER_MS ago, if
- * the Member is still pending. Someone who unsubscribed gets no second mail about rejoining. The
- * reminder is claimed with a conditional UPDATE first, so a request is reminded at most once
- * even when two cron runs overlap. Returns the number sent.
+ * The 15-minute cron's mail. Two kinds of request are due:
+ *   - one whose confirmation couldn't be sent (`last_sent_at` before `created_at`, putBack above):
+ *     the confirmation goes out now, first, since someone was told to look for it;
+ *   - an open sign-up whose last send was REMINDER_AFTER_MS ago and whose Member is still pending:
+ *     one reminder. Someone who unsubscribed gets no second mail about rejoining.
+ * The reminder is claimed with a conditional UPDATE first, so a request is reminded at most once
+ * even when two cron runs overlap.
+ *
+ * One address that fails doesn't stop the rest: it is put back for a later run, at most until
+ * MAX_SENDS tries, and passed to `onError`. Returns the number sent.
  */
-export async function sendGentleReminders(deps: AudienceDeps, limit = 50): Promise<number> {
+export async function sendGentleReminders(
+  deps: AudienceDeps,
+  limit = 50,
+  onError: (error: Error, requestId: string) => void = () => undefined,
+): Promise<number> {
   const { db } = deps;
   const now = clock(deps);
-  const due = await all<{ id: string }>(
+  const due = await all<{ id: string; member_id: string; kind: ConfirmKind; unsent: number }>(
     db,
-    `SELECT q.id FROM confirm_requests q JOIN members m ON m.id = q.member_id
+    `SELECT q.id, q.member_id, q.kind, q.last_sent_at < q.created_at AS unsent
+       FROM confirm_requests q JOIN members m ON m.id = q.member_id
       WHERE q.confirmed_at IS NULL AND q.reminded_at IS NULL AND q.last_sent_at <= ?1 AND q.expires_at > ?2
-        AND q.kind = 'subscribe' AND m.status = 'pending'
-      ORDER BY q.last_sent_at LIMIT ?3`,
+        AND ((q.kind = 'subscribe' AND m.status = 'pending')
+          OR (q.kind = 'return' AND m.status = 'unsubscribed' AND q.last_sent_at < q.created_at))
+      ORDER BY unsent DESC, q.last_sent_at LIMIT ?3`,
     now - REMINDER_AFTER_MS,
     now + 60_000,
     limit,
   );
   let sent = 0;
-  for (const { id } of due) {
+  for (const request of due) {
+    try {
+      const mailed = request.unsent
+        ? await sendUnsent(deps, request)
+        : await sendReminder(deps, request.id, now);
+      if (mailed) sent++;
+    } catch (error) {
+      onError(error instanceof Error ? error : new Error(String(error)), request.id);
+    }
+  }
+  return sent;
+}
+
+/** Sends the confirmation of a request whose earlier tries all failed. */
+async function sendUnsent(
+  deps: AudienceDeps,
+  request: { id: string; member_id: string; kind: ConfirmKind },
+): Promise<boolean> {
+  const result = await sendConfirmation(deps, {
+    memberId: request.member_id,
+    kind: request.kind,
+  });
+  if (result === 'sent') return true;
+  // Suppressed since, or no longer allowed a mail: take it off the list, or every run would find
+  // it again. A request someone else has just sent isn't unsent any more and is left alone.
+  await run(
+    deps.db,
+    'UPDATE confirm_requests SET reminded_at = ?1 WHERE id = ?2 AND last_sent_at < created_at',
+    clock(deps),
+    request.id,
+  );
+  return false;
+}
+
+async function sendReminder(deps: AudienceDeps, id: string, now: number): Promise<boolean> {
+  const { db } = deps;
+  try {
     const claimed = await first<{ member_id: string; kind: ConfirmKind; expires_at: number }>(
       db,
       'UPDATE confirm_requests SET reminded_at = ?1 WHERE id = ?2 AND reminded_at IS NULL RETURNING member_id, kind, expires_at',
       now,
       id,
     );
-    if (!claimed) continue;
+    if (!claimed) return false;
     const row = await loadMemberChannel(db, claimed.member_id);
-    if (!row || row.status !== confirmsFrom(claimed.kind)) continue;
-    if (await isSuppressedFor(db, row.workspace_id, row.channel_id, row.email)) continue;
+    if (!row || row.status !== confirmsFrom(claimed.kind)) return false;
+    if (await isSuppressedFor(db, row.workspace_id, row.channel_id, row.email)) return false;
     await deps.mail.send(
       await confirmationMail(deps, row, {
         requestId: id,
@@ -635,9 +747,11 @@ export async function sendGentleReminders(deps: AudienceDeps, limit = 50): Promi
         expiresAt: claimed.expires_at,
       }),
     );
-    sent++;
+    return true;
+  } catch (error) {
+    await putBack(db, id, now, 'reminder').catch(() => undefined);
+    throw error;
   }
-  return sent;
 }
 
 // ---- Capture Form daily counts ----------------------------------------------------------------

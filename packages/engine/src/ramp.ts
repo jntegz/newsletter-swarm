@@ -100,9 +100,10 @@ interface Health {
   complaints: number;
 }
 
+/** How a ramp's emails did. A ramp belongs to one Channel, whose Deliveries are indexed by time. */
 async function healthBetween(
   db: D1Database,
-  rampId: string,
+  ramp: Pick<RampRow, 'id' | 'channel_id'>,
   from: number,
   to: number,
 ): Promise<Health> {
@@ -111,11 +112,12 @@ async function healthBetween(
     `SELECT count(*) AS sent,
             coalesce(sum(d.status = 'bounced'), 0) AS bounces,
             coalesce(sum(d.status = 'complained'), 0) AS complaints
-       FROM deliveries d JOIN broadcasts b ON b.id = d.broadcast_id
-      WHERE b.ramp_id = ?1 AND d.sent_at >= ?2 AND d.sent_at < ?3`,
-    rampId,
+       FROM deliveries d CROSS JOIN broadcasts b ON b.id = d.broadcast_id
+      WHERE d.channel_id = ?4 AND b.ramp_id = ?1 AND d.sent_at >= ?2 AND d.sent_at < ?3`,
+    ramp.id,
     from,
     to,
+    ramp.channel_id,
   );
   return row ?? { sent: 0, bounces: 0, complaints: 0 };
 }
@@ -139,7 +141,7 @@ export function judge(
 /** What a new day makes of a ramp, from how its last day went. Writes nothing. */
 async function nextDay(db: D1Database, ramp: RampRow) {
   const dayStart = Date.parse(`${ramp.day}T00:00:00Z`);
-  const health = await healthBetween(db, ramp.id, dayStart, dayStart + 86_400_000);
+  const health = await healthBetween(db, ramp, dayStart, dayStart + 86_400_000);
   const problem = ramp.status === 'warming' ? judge(ramp, health) : null;
 
   let status = ramp.status;
@@ -299,7 +301,7 @@ export async function checkRampHealth(
 ): Promise<string | null> {
   const ramp = await first<RampRow>(db, 'SELECT * FROM reputation_ramps WHERE id = ?1', rampId);
   if (!ramp || ramp.status !== 'warming') return null;
-  const health = await healthBetween(db, rampId, now - 86_400_000, now + 1);
+  const health = await healthBetween(db, ramp, now - 86_400_000, now + 1);
   const problem = judge(ramp, health);
   if (!problem) return null;
   const paused = await first<{ id: string }>(

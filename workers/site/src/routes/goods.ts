@@ -159,7 +159,7 @@ ${signedIn ? (member ? buyerLine({ memberId: member.id, email: member.email }) :
         description: good.description.slice(0, 160) || `${good.name} from ${channel.name}.`,
         path: goodPath(good.slug),
       },
-      body: `<article class="sw-page"><h1>${h(good.name)}</h1>${paragraphs(good.description)}${form}${member ? SIGNOUT_FORM : ''}</article>${open ? `<script src="${TURNSTILE_SCRIPT}" async defer></script>` : ''}`,
+      body: `<article class="sw-page"><h1>${h(good.name)}</h1>${paragraphs(good.description)}${form}${member ? SIGNOUT_FORM : ''}</article>${open ? `<script nonce="${h(c.get('nonce'))}" src="${TURNSTILE_SCRIPT}" async defer></script>` : ''}`,
       subscribe: false,
     }),
     { cache: 'private' },

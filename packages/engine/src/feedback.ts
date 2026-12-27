@@ -6,7 +6,8 @@
 import { appendAudit } from '@swarm/db';
 import { MEMBER_STATUSES, canTransition, type MemberStatus } from '@swarm/domain';
 import { classifyBounce } from './bounce-classifier';
-import { recordBounce, recordDelivered } from './bounces';
+import { deliveredStatement, recordBounce } from './bounces';
+import { mayBeUnrecorded } from './codes';
 import { first, newIdFor, run } from './db';
 import { complaintUnsubscribedStatement, memberUnsubscribedStatement } from './platform-events';
 import { checkRampHealth } from './ramp';
@@ -487,6 +488,11 @@ export interface FeedbackResult {
   rampPaused?: string | null;
   /** Set when the event changed a Member, so Circles need a look. */
   memberChangedIn?: string;
+  /**
+   * The event names an email sent moments ago that isn't recorded yet. Nothing was applied, and
+   * the caller must have the sender try again: answering "done" would lose it for good.
+   */
+  early?: boolean;
 }
 
 export async function applySesEvent(
@@ -497,19 +503,27 @@ export async function applySesEvent(
 ): Promise<FeedbackResult> {
   const type = event.eventType ?? event.notificationType;
   const delivery = await deliveryFor(db, event);
-  if (!delivery) return applyDirectSendEvent(db, event, type, now, options);
+  if (!delivery) {
+    const result = await applyDirectSendEvent(db, event, type, now, options);
+    // Without tags (a mail server's own report), Swarm's Message-ID starts with the Delivery's id.
+    const named = event.mail?.tags?.delivery?.[0] ?? event.mail?.messageId?.split('@')[0];
+    return !result.handled && !result.kind && mayBeUnrecorded(named, now)
+      ? { handled: false, early: true }
+      : result;
+  }
   // An event whose body isn't signed changes nothing unless it agrees with Swarm's record.
   if (options.corroborate && !agrees(event, delivery)) return { handled: false, kind: 'ignored' };
 
   if (type === 'Delivery') {
-    await run(
-      db,
-      `UPDATE deliveries SET status = 'delivered', delivered_at = coalesce(delivered_at, ?1) WHERE id = ?2 AND status = 'sent'`,
-      now,
-      delivery.id,
-    );
-    // A delivered email starts the "in a row" count of soft bounces again.
-    await recordDelivered(db, delivery.workspace_id, delivery.email, now);
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE deliveries SET status = 'delivered', delivered_at = coalesce(delivered_at, ?1) WHERE id = ?2 AND status = 'sent'`,
+        )
+        .bind(now, delivery.id),
+      // A delivered email starts the "in a row" count of soft bounces again.
+      deliveredStatement(db, delivery.workspace_id, delivery.email, now),
+    ]);
     return { handled: true, kind: 'delivery' };
   }
 
@@ -675,7 +689,7 @@ async function applyDirectSendEvent(
     );
   if (type === 'Delivery') {
     await status('delivered', `'sent'`);
-    if (send.email) await recordDelivered(db, send.workspace_id, send.email, now);
+    if (send.email) await deliveredStatement(db, send.workspace_id, send.email, now).run();
     return { handled: true, kind: 'delivery' };
   }
   if (type === 'Reject') {
@@ -780,6 +794,17 @@ export async function unsubscribeTarget(db: D1Database, deliveryId: string, now 
       WHERE s.id = 'dn_' || substr(?1, 4) AND s.kind = 'one_off'`,
     deliveryId,
   );
+}
+
+/** Whether a Delivery an unsubscribe code names was sent moments ago and has no row yet. */
+export async function isUnrecorded(
+  db: D1Database,
+  deliveryId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  if (!mayBeUnrecorded(deliveryId, now)) return false;
+  // A row that names nobody any more (erased, deleted) is not a missing one.
+  return !(await first(db, 'SELECT 1 FROM deliveries WHERE id = ?1', deliveryId));
 }
 
 /**

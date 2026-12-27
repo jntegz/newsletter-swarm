@@ -114,7 +114,6 @@ describe('a design with an uploaded font', () => {
     )
       .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channel.id)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${channel.id}`);
     const font = (
       await json<{ data: MediaAsset }>(
         await upload(channel.id, owner.cookie, uploadForm(fontBytes('wOF2'))),

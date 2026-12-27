@@ -286,6 +286,7 @@ export async function deployWorkerFromRelease(ctx: Ctx, release: Release, worker
     ...(config.compatibility_flags ? { compatibility_flags: config.compatibility_flags } : {}),
     bindings: bindingsFrom(block, await secretValues(worker, ctx.state, ctx.secrets)),
     ...(config.observability ? { observability: config.observability } : {}),
+    ...(config.placement ? { placement: config.placement } : {}),
     ...(migrations ? { migrations } : {}),
     ...(assets && jwt
       ? {

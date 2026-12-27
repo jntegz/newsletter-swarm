@@ -9,7 +9,7 @@
 import { all, appendAudit, first, run } from '@swarm/db';
 import type { SiteDesign, ThemeProblem } from '@swarm/domain';
 import { publishSiteDesign } from '@swarm/engine/site-design';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { createLogger } from '@swarm/runtime';
 import type { JobsEnv } from '../env';
 
@@ -91,7 +91,7 @@ export async function publishDueSiteDesigns(
   const db = env.DB;
   const token = crypto.randomUUID();
   const claimed = await claimDueSchedules(db, token, now);
-  const flags = new FlagService(new D1FlagStore(db, env.CACHE));
+  const flags = cachedFlags(env);
   const counts = { published: 0, failed: 0, lost: 0 };
   for (const row of claimed) {
     try {

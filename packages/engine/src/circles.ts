@@ -169,6 +169,28 @@ for (const key of CIRCLE_SOURCE_KEYS) {
   COLUMNS[`source.${key}`] = { kind: 'text', sql: `json_extract(m.source_json, '$.${key}')` };
 }
 
+/**
+ * Fields a rule can rest on between changes: what they read moves only when the Member (whose
+ * updated_at then moves too) or their tags change, and a tag change always queues a refresh. The
+ * jobs cron evaluates a rule made only of these when a Member of the Channel changed since, and
+ * once a day; every other rule, a field missing here included, hourly. Left out on purpose:
+ * profile fields (an Ask's answer writes one without queuing a refresh), email_check,
+ * referral_count, opened_days, clicked_days, the engagement score, level (it ends by itself) and
+ * circle (it follows another Circle). A "within N days" comparison is hourly on any field.
+ */
+export const CIRCLE_STEADY_FIELDS: readonly string[] = [
+  'email',
+  'first_name',
+  'last_name',
+  'status',
+  'digest',
+  'created_at',
+  'confirmed_at',
+  'form_id',
+  'tag',
+  ...CIRCLE_SOURCE_KEYS.map((key) => `source.${key}`),
+];
+
 const TEXT_CMPS = [
   'eq',
   'neq',
@@ -907,16 +929,23 @@ export async function countAudience(
  */
 export const CIRCLE_STUCK_AFTER_MS = 15 * 60 * 1000;
 
+/** Wait before a change is evaluated. Everything that changes meanwhile shares the evaluation. */
+const REFRESH_DELAY_SECONDS = 300;
+/** The same for a Circle a live Flow waits on: joining it should start the Flow right away. */
+const FLOW_REFRESH_DELAY_SECONDS = 30;
+
 /**
  * Event-driven refresh: queues a re-evaluation of every Circle in the Channel after member data
- * changed. Circles already waiting for one are skipped, and the message is delayed a little, so
- * a burst of changes costs one evaluation per Circle.
+ * changed. Circles already waiting for one are skipped, and the message is delayed, so a burst of
+ * changes costs one evaluation per Circle. Sends and previews evaluate rules live, so only what
+ * reads the stored membership sees the wait: the count and the list in the dashboard, exports and
+ * bulk actions, and Flows, which get the short one. Both end well before CIRCLE_STUCK_AFTER_MS.
  */
 export async function enqueueChannelCircleRefresh(
   db: D1Database,
   queue: JobQueue,
   channelId: string,
-  options: { now?: number; delaySeconds?: number } = {},
+  options: { now?: number } = {},
 ): Promise<number> {
   const now = options.now ?? Date.now();
   const rows = await all<{ id: string; generation: number }>(
@@ -927,11 +956,44 @@ export async function enqueueChannelCircleRefresh(
     channelId,
     now,
   );
+  if (!rows.length) return 0;
+  const soon = await circlesFlowsUse(db, channelId);
   for (const row of rows) {
     await queue.send(
       { type: 'circle_refresh', circleId: row.id, generation: row.generation },
-      { delaySeconds: options.delaySeconds ?? 30 },
+      { delaySeconds: soon.has(row.id) ? FLOW_REFRESH_DELAY_SECONDS : REFRESH_DELAY_SECONDS },
     );
   }
   return rows.length;
+}
+
+/**
+ * Circles whose stored membership a live Flow reads: it starts when someone enters or leaves one,
+ * or a filter, wait or branch asks who is in it. Also the Circles those are built on. Found by id
+ * in the graph (of the live version, and of older ones people are still going through), so a new
+ * kind of node that names a Circle counts without a change here.
+ */
+async function circlesFlowsUse(db: D1Database, channelId: string): Promise<Set<string>> {
+  const graphs = await all<{ graph_json: string }>(
+    db,
+    `SELECT v.graph_json FROM flows f JOIN flow_versions v ON v.flow_id = f.id
+      WHERE f.channel_id = ?1 AND f.status = 'live' AND f.deleted_at IS NULL
+        AND (v.version = f.live_version
+          OR EXISTS (SELECT 1 FROM flow_runs r WHERE r.flow_id = f.id AND r.version = v.version
+                        AND r.status IN ('running', 'waiting')))
+        AND instr(v.graph_json, 'circle') > 0`,
+    channelId,
+  );
+  if (!graphs.length) return new Set();
+  const circles = await all<{ id: string; rule_json: string }>(
+    db,
+    'SELECT id, rule_json FROM circles WHERE channel_id = ?1 AND deleted_at IS NULL',
+    channelId,
+  );
+  const rules = new Map(circles.map((c) => [c.id, c.rule_json]));
+  const named = (text: string) => [...rules.keys()].filter((id) => text.includes(id));
+  const used = new Set(graphs.flatMap((g) => named(g.graph_json)));
+  // A Set visits what is added while it is walked, so this follows Circles built on Circles.
+  for (const id of used) for (const inner of named(rules.get(id) ?? '')) used.add(inner);
+  return used;
 }

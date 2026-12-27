@@ -1,5 +1,5 @@
-import { env, runDurableObjectAlarm } from 'cloudflare:test';
-import { describe, expect, it } from 'vitest';
+import { env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import { describe, expect, it, vi } from 'vitest';
 
 const bucket = (name: string) => env.API_RATE_LIMITER.get(env.API_RATE_LIMITER.idFromName(name));
 const T0 = 1_800_000_000_000;
@@ -42,10 +42,47 @@ describe('ApiRateLimiter', () => {
   });
 
   it('keeps principals apart and forgets one when its alarm fires', async () => {
-    expect((await bucket('a').take(1, 1, Date.now())).allowed).toBe(true);
-    expect((await bucket('a').take(1, 1, Date.now())).allowed).toBe(false);
-    expect((await bucket('b').take(1, 1, Date.now())).allowed).toBe(true);
-    expect(await runDurableObjectAlarm(bucket('a'))).toBe(true);
-    expect((await bucket('a').take(1, 1, Date.now())).allowed).toBe(true);
+    // Two minutes ago, so that bucket is full again by the time the alarm runs.
+    const past = Date.now() - 120_000;
+    const now = Date.now();
+    expect((await bucket('a').take(1, 1, now)).allowed).toBe(true);
+    expect((await bucket('a').take(1, 1, now)).allowed).toBe(false);
+    expect((await bucket('b').take(1, 1, now)).allowed).toBe(true);
+    expect((await bucket('c').take(1, 1, past)).allowed).toBe(true);
+    // Already due, so it may have run by itself.
+    await runDurableObjectAlarm(bucket('c'));
+    await vi.waitFor(() =>
+      runInDurableObject(bucket('c'), async (_, state) => {
+        expect(await state.storage.get('b')).toBeUndefined();
+        expect(await state.storage.getAlarm()).toBeNull();
+      }),
+    );
+    expect((await bucket('c').take(1, 1, past)).allowed).toBe(true);
+  });
+
+  it('an alarm that comes while the bucket is in use forgets nothing', async () => {
+    const stub = bucket('in-use');
+    const now = Date.now();
+    expect((await stub.take(1, 1, now)).allowed).toBe(true);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await stub.take(1, 1, now)).allowed).toBe(false);
+  });
+
+  it('saves after a sixth of a minute’s allowance, and every request when that is under one', async () => {
+    const saves = async (name: string, perMinute: number, requests: number) => {
+      const stub = bucket(name);
+      let count = 0;
+      let last: unknown;
+      for (let i = 0; i < requests; i++) {
+        await stub.take(perMinute, perMinute, T0);
+        const stored = await runInDurableObject(stub, (_, state) => state.storage.get('b'));
+        if (JSON.stringify(stored) !== JSON.stringify(last)) count++;
+        last = stored;
+      }
+      return count;
+    };
+    // 60 a minute: the first request, then one in ten.
+    expect(await saves('sixty', 60, 41)).toBe(5);
+    expect(await saves('five', 5, 5)).toBe(5);
   });
 });

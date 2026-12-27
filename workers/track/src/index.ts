@@ -10,10 +10,13 @@
 //               The code is in every copy of the email, forwarded ones too, so the answer names
 //               only the publication, never the address.
 // Recording happens in waitUntil, so the response never waits on the database.
+//
+// The send worker records an email just after the mail service took it, so a link can be used
+// before that: a click still redirects, and an unsubscribe asks to be tried again in a minute.
 import {
   EngineEnvFields,
-  linkFor,
-  linkHostServes,
+  followLink,
+  isUnrecorded,
   readTrackToken,
   readUnsubscribeCode,
   recordClick,
@@ -112,29 +115,30 @@ const tooOld = () =>
     410,
   );
 
+/** A code of an email sent moments ago, which isn't recorded yet. 503, so nobody counts it as done. */
+const tooSoon = () => {
+  const res = page(
+    'Try again in a minute',
+    '<h1>Try again in a minute</h1><p>This email was sent only moments ago and is still being recorded, so nothing was changed yet. Open the link again in a minute.</p>',
+    503,
+  );
+  res.headers.set('retry-after', '60');
+  return res;
+};
+
+/** The answer for a real code whose email finds nobody. */
+const notFound = async (db: D1Database, deliveryId: string) =>
+  (await isUnrecorded(db, deliveryId)) ? tooSoon() : tooOld();
+
 const clickHandler = async (c: Context<AppEnv>) => {
   const env = parseEnv(c.env);
   const claims = await readTrackToken(env.TRACK_KEYS, c.req.param('token') ?? '');
   if (!claims?.l) return brokenLink();
-  const target = await linkFor(env.DB, claims.d, claims.l);
-  if (!target) return brokenLink();
+  const ids = { deliveryId: claims.d, linkTargetId: claims.l };
   // A publication's own link domain redirects only for that publication's emails.
-  if (!(await linkHostServes(env.DB, new URL(c.req.url).host, target.channelId))) {
-    return brokenLink();
-  }
-  later(
-    c,
-    recordClick(
-      env.DB,
-      {
-        deliveryId: claims.d,
-        linkTargetId: claims.l,
-        broadcastId: target.broadcastId,
-        sentAt: target.sentAt,
-      },
-      signals(c),
-    ),
-  );
+  const target = await followLink(env.DB, ids, new URL(c.req.url).host);
+  if (!target) return brokenLink();
+  if (target.delivery) later(c, recordClick(env.DB, { ...ids, ...target.delivery }, signals(c)));
   return new Response(null, {
     status: 302,
     headers: {
@@ -162,7 +166,7 @@ app.get('/u/:code', async (c) => {
   const env = parseEnv(c.env);
   const deliveryId = await readUnsubscribeCode(env.UNSUBSCRIBE_KEYS, c.req.param('code'));
   if (!deliveryId) return brokenLink();
-  if (!(await unsubscribeTarget(env.DB, deliveryId))) return tooOld();
+  if (!(await unsubscribeTarget(env.DB, deliveryId))) return notFound(env.DB, deliveryId);
   // A Broadcast sent to Rosters (docs/rosters.md): leave those Rosters, or everything.
   const plan = await rosterUnsubscribePlan(env.DB, deliveryId);
   if (plan) {
@@ -189,7 +193,7 @@ app.post('/u/:code', async (c) => {
   const body = await c.req.text();
   const scope = new URLSearchParams(body).get('scope') === 'all' ? 'all' : 'auto';
   const result = await unsubscribeDelivery(env.DB, deliveryId, Date.now(), { scope });
-  if (!result) return tooOld();
+  if (!result) return notFound(env.DB, deliveryId);
   // Mailbox providers POST "List-Unsubscribe=One-Click" and only look at the status.
   if (/(^|&)List-Unsubscribe=One-Click(&|$)/.test(body)) {
     return c.text('Unsubscribed', 200, { 'cache-control': 'no-store' });

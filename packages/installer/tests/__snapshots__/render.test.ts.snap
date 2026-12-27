@@ -14,6 +14,9 @@ exports[`render with resend > api: only the production block changes, comments s
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // Runs near the database rather than near the operator: one dashboard request makes several
+  // database reads. The site worker stays near its readers.
+  "placement": { "mode": "smart" },
 
   // Local development. Secrets (AUTH_KEYS, TURNSTILE_SECRET_KEY, Google) go in .dev.vars;
   // see .dev.vars.example. Real resource ids for staging and production are written by
@@ -341,7 +344,9 @@ exports[`render with resend > capture: only the production block changes, commen
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   // Gentle Reminders.
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
@@ -523,7 +528,9 @@ exports[`render with resend > events: only the production block changes, comment
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": {
     "ENVIRONMENT": "development",
     // Links are signed per family (docs/security.md "Keys"). Locally there are no old links to
@@ -984,7 +991,6 @@ exports[`render with resend > send: only the production block changes, comments 
       "migrations_dir": "../../migrations",
     },
   ],
-  "kv_namespaces": [{ "binding": "CACHE", "id": "local" }],
   "r2_buckets": [{ "binding": "DEV_MAILBOX", "bucket_name": "swarm-dev-mailbox" }],
   "durable_objects": {
     "bindings": [
@@ -1040,7 +1046,6 @@ exports[`render with resend > send: only the production block changes, comments 
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "unprovisioned" }],
       "durable_objects": {
         "bindings": [
           {
@@ -1097,7 +1102,6 @@ exports[`render with resend > send: only the production block changes, comments 
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "0123456789abcdef0123456789abcdef" }],
       "durable_objects": {
         "bindings": [
           { "name": "SEND_MONITOR", "class_name": "SendMonitor", "script_name": "swarm-realtime" },
@@ -1145,7 +1149,9 @@ exports[`render with resend > site: only the production block changes, comments 
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": {
     "ENVIRONMENT": "development",
     // Links are signed per family (docs/security.md "Keys"). Locally there are no old links to
@@ -1343,7 +1349,9 @@ exports[`render with resend > track: only the production block changes, comments
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": { "ENVIRONMENT": "development" },
   "d1_databases": [
     {
@@ -1497,6 +1505,9 @@ exports[`render with ses > api: only the production block changes, comments stay
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // Runs near the database rather than near the operator: one dashboard request makes several
+  // database reads. The site worker stays near its readers.
+  "placement": { "mode": "smart" },
 
   // Local development. Secrets (AUTH_KEYS, TURNSTILE_SECRET_KEY, Google) go in .dev.vars;
   // see .dev.vars.example. Real resource ids for staging and production are written by
@@ -1827,7 +1838,9 @@ exports[`render with ses > capture: only the production block changes, comments 
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   // Gentle Reminders.
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
@@ -2010,7 +2023,9 @@ exports[`render with ses > events: only the production block changes, comments s
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": {
     "ENVIRONMENT": "development",
     // Links are signed per family (docs/security.md "Keys"). Locally there are no old links to
@@ -2473,7 +2488,6 @@ exports[`render with ses > send: only the production block changes, comments sta
       "migrations_dir": "../../migrations",
     },
   ],
-  "kv_namespaces": [{ "binding": "CACHE", "id": "local" }],
   "r2_buckets": [{ "binding": "DEV_MAILBOX", "bucket_name": "swarm-dev-mailbox" }],
   "durable_objects": {
     "bindings": [
@@ -2529,7 +2543,6 @@ exports[`render with ses > send: only the production block changes, comments sta
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "unprovisioned" }],
       "durable_objects": {
         "bindings": [
           {
@@ -2588,7 +2601,6 @@ exports[`render with ses > send: only the production block changes, comments sta
           "migrations_dir": "../../migrations",
         },
       ],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "0123456789abcdef0123456789abcdef" }],
       "durable_objects": {
         "bindings": [
           { "name": "SEND_MONITOR", "class_name": "SendMonitor", "script_name": "swarm-realtime" },
@@ -2636,7 +2648,9 @@ exports[`render with ses > site: only the production block changes, comments sta
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": {
     "ENVIRONMENT": "development",
     // Links are signed per family (docs/security.md "Keys"). Locally there are no old links to
@@ -2835,7 +2849,9 @@ exports[`render with ses > track: only the production block changes, comments st
   "preview_urls": false,
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  "observability": { "enabled": true },
+  // Swarm's own redacted log lines only. Cloudflare's request log would keep whole addresses for
+  // days, and the ones this worker answers carry signed links (docs/security.md "Logs").
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "vars": { "ENVIRONMENT": "development" },
   "d1_databases": [
     {

@@ -1075,6 +1075,14 @@ table deliveries
   index deliveries_recent_by_channel (channel_id, sent_at)
   index (pk) UNIQUE (id)
   index (u) UNIQUE (broadcast_id, member_id)
+table direct_send_days
+  workspace_id TEXT NOT NULL PK1
+  day TEXT NOT NULL PK2
+  sends INTEGER NOT NULL
+  CHECK (length(day) = 10)
+  CHECK (sends >= 0)
+  fk workspace_id -> workspaces(id) on delete cascade on update no action
+  index (pk) UNIQUE (workspace_id, day)
 table direct_sends
   id TEXT PK1
   workspace_id TEXT NOT NULL
@@ -2336,6 +2344,7 @@ table member_entitlements
   fk level_id -> membership_levels(id) on delete set null on update no action
   fk channel_id -> channels(id) on delete cascade on update no action
   fk member_id -> members(id) on delete cascade on update no action
+  index member_entitlements_expiry PARTIAL (expires_at)
   index (pk) UNIQUE (member_id, kind)
 table member_events
   seq INTEGER PK1
@@ -2438,9 +2447,12 @@ table member_subscriptions
   fk channel_id -> channels(id) on delete cascade on update no action
   index member_subscriptions_by_channel (channel_id, status, created_at)
   index member_subscriptions_by_member (member_id, status)
+  index member_subscriptions_by_price PARTIAL (price_id)
   index member_subscriptions_gift_end PARTIAL (current_period_end)
   index member_subscriptions_grace PARTIAL (grace_until)
+  index member_subscriptions_grant_end PARTIAL (current_period_end)
   index member_subscriptions_paypal UNIQUE PARTIAL (paypal_subscription_id)
+  index member_subscriptions_paypal_end PARTIAL (cancel_at)
   index (pk) UNIQUE (id)
   index (u) UNIQUE (stripe_subscription_id)
 table member_tags
@@ -2931,6 +2943,7 @@ table referrals
   index referrals_by_referrer (referrer_id)
   index referrals_by_status (channel_id, status, created_at)
   index referrals_cluster PARTIAL (referrer_id, ip_prefix, created_at)
+  index referrals_pending PARTIAL (created_at)
   index (pk) UNIQUE (id)
   index (u) UNIQUE (referred_id)
 table reputation_ramp_days
@@ -4004,6 +4017,7 @@ index media_by_workspace: CREATE INDEX media_by_workspace ON media (workspace_id
 index member_consents_by_member: CREATE INDEX member_consents_by_member ON member_consents (member_id, created_at)
 index member_engagement_by_band: CREATE INDEX member_engagement_by_band ON member_engagement (channel_id, band)
 index member_engagement_by_score: CREATE INDEX member_engagement_by_score ON member_engagement (channel_id, score)
+index member_entitlements_expiry: CREATE INDEX member_entitlements_expiry ON member_entitlements (expires_at) WHERE expires_at IS NOT NULL
 index member_events_by_member: CREATE INDEX member_events_by_member ON member_events (member_id, created_at)
 index member_events_processed: CREATE INDEX member_events_processed ON member_events (processed_at) WHERE processed_at IS NOT NULL
 index member_events_unprocessed: CREATE INDEX member_events_unprocessed ON member_events (seq) WHERE processed_at IS NULL
@@ -4013,9 +4027,12 @@ index member_fields_key: CREATE UNIQUE INDEX member_fields_key ON member_fields 
 index member_send_hours_by_age: CREATE INDEX member_send_hours_by_age ON member_send_hours (computed_at)
 index member_subscriptions_by_channel: CREATE INDEX member_subscriptions_by_channel ON member_subscriptions (channel_id, status, created_at)
 index member_subscriptions_by_member: CREATE INDEX member_subscriptions_by_member ON member_subscriptions (member_id, status)
+index member_subscriptions_by_price: CREATE INDEX member_subscriptions_by_price ON member_subscriptions (price_id) WHERE source = 'stripe' AND revoked_at IS NULL
 index member_subscriptions_gift_end: CREATE INDEX member_subscriptions_gift_end ON member_subscriptions (current_period_end) WHERE source = 'gift' AND status = 'active'
 index member_subscriptions_grace: CREATE INDEX member_subscriptions_grace ON member_subscriptions (grace_until) WHERE grace_until IS NOT NULL
+index member_subscriptions_grant_end: CREATE INDEX member_subscriptions_grant_end ON member_subscriptions (current_period_end) WHERE source IN ('comp', 'gift') AND status = 'active' AND revoked_at IS NULL
 index member_subscriptions_paypal: CREATE UNIQUE INDEX member_subscriptions_paypal ON member_subscriptions (paypal_subscription_id) WHERE paypal_subscription_id IS NOT NULL
+index member_subscriptions_paypal_end: CREATE INDEX member_subscriptions_paypal_end ON member_subscriptions (cancel_at) WHERE paypal_subscription_id IS NOT NULL AND cancel_at IS NOT NULL AND revoked_at IS NULL
 index member_tags_by_tag: CREATE INDEX member_tags_by_tag ON member_tags (tag_id, member_id)
 index members_active_by_channel: CREATE INDEX members_active_by_channel ON members (channel_id, id) WHERE status = 'active'
 index members_by_channel_created: CREATE INDEX members_by_channel_created ON members (channel_id, created_at)
@@ -4063,6 +4080,7 @@ index recovery_codes_by_operator: CREATE INDEX recovery_codes_by_operator ON rec
 index referrals_by_referrer: CREATE INDEX referrals_by_referrer ON referrals (referrer_id)
 index referrals_by_status: CREATE INDEX referrals_by_status ON referrals (channel_id, status, created_at)
 index referrals_cluster: CREATE INDEX referrals_cluster ON referrals (referrer_id, ip_prefix, created_at) WHERE ip_prefix IS NOT NULL
+index referrals_pending: CREATE INDEX referrals_pending ON referrals (created_at) WHERE status = 'pending'
 index reputation_ramps_pause_notice_due: CREATE INDEX reputation_ramps_pause_notice_due ON reputation_ramps (id) WHERE pause_notice = 'due'
 index reputation_ramps_scope: CREATE UNIQUE INDEX reputation_ramps_scope ON reputation_ramps (channel_id, ifnull(sending_domain_id, ''))
 index roster_members_by_member: CREATE INDEX roster_members_by_member ON roster_members (member_id, status)

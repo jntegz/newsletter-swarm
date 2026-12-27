@@ -312,7 +312,7 @@ On Subscribers the filters live in the address (`?status=&tag=&circle=&q=&cols=`
 **One save model per kind of control.**
 
 - A toggle, radio group or select saves as it changes, and shows "Saved" with Undo beside it when the change can be taken back (`role="status"`).
-- A form of several fields shows nothing to press until something changes. Then a bar sticks to the bottom of the window with "Unsaved changes · Discard · Save", and the browser asks before the page is closed or reloaded.
+- A form of several fields shows nothing to press until something changes. Then a bar sticks to the bottom of the window with "Unsaved changes · Discard · Save". The browser asks before the page is closed or reloaded, and going to another page asks "Leave without saving?" (`shell/unsaved.tsx`).
 - There are no greyed-out Save buttons.
 - **Workspace and Team settings** are bands too: Team lists each teammate by name and address with their role, then Invite a teammate, then Pending invites.
 - **Inactive readers** also offers "Start a re-engagement automation", which opens New automation with that recipe chosen, or the existing one.
@@ -331,7 +331,7 @@ The website's pages are a row of links in three groups, with a hairline between 
 - **Template** is a grid of compact cards, two to a row: the template's picture, its name with "In use" in green on the chosen one, and two lines of description. The chosen card has a night ring.
 - **The development preview** (`?mock=1`) draws the design inside the site's shell, the essentials of its base stylesheet and layout (page width, 22px gutters, header and footer), as the theme gallery does, so it looks as the site does.
 - **The panel and the preview:** a 380px panel with Template, Style, Sections and Code tabs (Code widens to about half for admins), and the live preview filling the rest on `--surface-alt`, sticky under the bar. Below 1020px the preview opens full screen from a Preview button.
-- **Saving:** the draft saves itself (800ms after a change, 250ms for style), retries until stored and is kept in memory until it is, so there is no Save button. Ctrl/⌘ S saves at once, and the browser asks before closing with unsaved work.
+- **Saving:** the draft saves itself (800ms after a change, 250ms for style), retries until stored and is kept in memory until it is, so there is no Save button. Ctrl/⌘ S saves at once, and the browser asks before closing with unsaved work. Leaving for another page does not ask: the draft saves as the studio closes.
 - **Undo instead of asking:** every change that can surprise (switching template, deleting a section, Reset to a theme, restoring a version, importing) happens at once and is offered back in a toast with Undo.
 - **Controls come from the theme's declarations:** colours as a picker plus a hex field with contrast warnings under them, fonts as a menu showing each name in its own face, 2 to 4 choices as segmented buttons, checkboxes as switches.
 - **Fonts:** the menu lists the built-in fonts, then "Your fonts" (the publication's uploaded fonts, each name in its own face, loaded from the media library), then "Upload a font…", which opens the upload form under the control: the file, its name and a required "Its licence allows use on a website" checkbox. Once uploaded it is chosen. A chosen font that was deleted keeps the control calm: the default's name in the field and a quiet `--surface-alt` note under it saying the site uses the theme's own font. The media library shows a font as "Aa Bb Cc" and a sample line in its face, never a broken image.

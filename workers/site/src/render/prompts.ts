@@ -8,9 +8,10 @@
 // - The form posts to the capture worker exactly like the site form (render/subscribe.ts), so the
 //   same checks and Signup Journeys apply.
 // - "No thanks" posts to /_swarm/prompt/dismiss, which records the dismissal in a first-party
-//   cookie (prompt ids and the end of each cooldown; nothing else, no identifier). A request
-//   carrying that cookie skips the edge cache and its page is not stored (middleware/edge.ts),
-//   since what it shows depends on the cookie.
+//   cookie (prompt ids and the end of each cooldown; nothing else, no identifier). The cookie
+//   lasts as long as its longest cooldown. While one is running, the reader's requests skip the
+//   edge cache and their pages are not stored (middleware/edge.ts), since what they show depends
+//   on the cookie; after that they are answered from the cache again.
 // Matching is by reader class (anonymous, free = anonymous or Member, everyone) and path globs,
 // so pages stay cacheable per reader class.
 import {
@@ -60,22 +61,24 @@ export function readDismissals(c: SiteContext, now = Date.now()): Map<string, nu
   return out;
 }
 
-/** The cookie value after dismissing `id` until `until` (ms). */
+/** The cookie after dismissing `id` until `until` (ms), kept until its longest cooldown ends. */
 export function writeDismissals(
   dismissals: Map<string, number>,
   id: string,
   until: number,
-): string {
+  now: number,
+): { value: string; maxAge: number } {
   const entries = [...dismissals.entries()].filter(([key]) => key !== id);
   entries.push([id, until]);
-  return entries
-    .slice(-PROMPT_COOKIE_MAX)
-    .map(([key, ms]) => `${key}.${Math.ceil(ms / 1000)}`)
-    .join('~');
+  const kept = entries.slice(-PROMPT_COOKIE_MAX);
+  return {
+    value: kept.map(([key, ms]) => `${key}.${Math.ceil(ms / 1000)}`).join('~'),
+    maxAge: Math.ceil((Math.max(...kept.map(([, ms]) => ms)) - now) / 1000),
+  };
 }
 
-/** Whether the request carries a dismissal cookie at all (the edge cache bypass). */
-export const hasPromptCookie = (c: SiteContext) => !!getCookie(c, promptCookieName(c.get('env')));
+/** Whether the request carries a dismissal still cooling down (the edge cache bypass). */
+export const hasActiveDismissal = (c: SiteContext) => readDismissals(c).size > 0;
 
 /** The Channel's published Smart Prompts that this site may use, newest first. */
 export async function sitePrompts(env: SiteEnv, channel: SiteChannel): Promise<SitePrompt[]> {

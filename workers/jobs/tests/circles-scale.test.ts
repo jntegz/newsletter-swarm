@@ -265,4 +265,24 @@ describe(`Circles over ${MEMBERS.toLocaleString('en-US')} Members`, () => {
       if (name === 'everyone') expect(row?.member_count).toBe(MEMBERS);
     }
   });
+
+  it('refreshes when more people join than fit in one value', async () => {
+    const jobs = parseJobsEnv({ ...env, JOBS_QUEUE: { send: async () => {} } } as unknown as Record<
+      string,
+      unknown
+    >);
+    const id = newId('circle');
+    // Evaluated before, and empty: the ids of all who join come to more than 2 MB.
+    await env.DB.prepare(
+      `INSERT INTO circles (id, workspace_id, channel_id, name, rule_json, generation, status, evaluated_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, 'Joining', ?4, 1, 'pending', 1, 0, 0)`,
+    )
+      .bind(id, workspaceId, channelId, JSON.stringify(RULES.everyone))
+      .run();
+    await refreshCircle(jobs, id, 1, now);
+    const row = await env.DB.prepare('SELECT member_count, status FROM circles WHERE id = ?1')
+      .bind(id)
+      .first<{ member_count: number; status: string }>();
+    expect(row).toEqual({ member_count: MEMBERS, status: 'ready' });
+  });
 });

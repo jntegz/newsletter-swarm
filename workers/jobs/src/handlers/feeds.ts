@@ -1,7 +1,7 @@
 // Feed Sync (Phase 8): the minute poll and release, and the daily item prune. The work itself is
 // in @swarm/engine (feed-sync.ts); this wires it to the env and the flag service.
 import { pruneFeedItems, runFeedSync, type FeedSyncRunDeps } from '@swarm/engine';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { createLogger } from '@swarm/runtime';
 import type { JobsEnv } from '../env';
 
@@ -15,7 +15,7 @@ export function useFeedFetchForTests(fetcher: typeof fetch | undefined): void {
 }
 
 function feedSyncDeps(env: JobsEnv): FeedSyncRunDeps {
-  const flags = new FlagService(new D1FlagStore(env.DB, env.CACHE));
+  const flags = cachedFlags(env);
   return {
     db: env.DB,
     fetch: injectedFetch ?? ((input, init) => fetch(input, init)),

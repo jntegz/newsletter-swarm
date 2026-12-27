@@ -23,7 +23,6 @@ const SendEnvSchema = BaseEnvSchema.extend({
    */
   MAIL_MAX_PER_SECOND: z.coerce.number().int().positive().optional(),
   DB: binding<D1Database>(),
-  CACHE: binding<KVNamespace>(),
   SEND_QUEUE: binding<Queue<SendMessage>>(),
   /** The realtime worker's SendMonitor. Optional: without it the dashboard polls. */
   SEND_MONITOR: binding<DurableObjectNamespace>().optional(),

@@ -2,12 +2,12 @@
 // a webhook endpoint or an export destination needs a second factor of the operator's own proved
 // in the last 10 minutes. The dashboard asks "Confirm it is you" and retries; the other owners and
 // admins are emailed; and "Pause all outbound feeds" stops them all at once.
-import { createHash, randomBytes } from 'node:crypto';
-import { expect, test, type Page } from '@playwright/test';
+import { randomBytes } from 'node:crypto';
+import { expect, test } from '@playwright/test';
 import {
   addAuthenticatorApp,
+  ageSecondFactorCheck,
   expectAccessible,
-  forgetCached,
   localSql,
   signIn,
   totpCode,
@@ -15,20 +15,6 @@ import {
 import { api, nextMail, workspaceOf } from './subscriber-links';
 
 const hex = () => randomBytes(16).toString('hex');
-
-/**
- * Makes this session's last second-factor check older than the 10 minutes a standing feed
- * accepts, as if the operator had verified a while ago. The api caches a session's facts in KV
- * for a few minutes, so the cached copy goes too.
- */
-async function ageSecondFactorCheck(page: Page, email: string) {
-  localSql(
-    `UPDATE sessions SET mfa_verified_at = mfa_verified_at - 3600000 WHERE operator_id = (SELECT id FROM operators WHERE email = '${email}') AND revoked_at IS NULL`,
-  );
-  const cookie = (await page.context().cookies()).find((c) => c.name.endsWith('swarm_session'));
-  if (!cookie) throw new Error('no session cookie');
-  forgetCached(`sess:v2:${createHash('sha256').update(cookie.value).digest('hex')}`);
-}
 
 /** An owner or admin who isn't signed in: someone who should hear about new feeds. */
 function addAdmin(workspaceId: string, email: string) {
@@ -93,7 +79,7 @@ test('standing feeds need a fresh second factor, tell the other admins, and paus
   };
 
   await test.step('an API key', async () => {
-    await ageSecondFactorCheck(page, owner);
+    ageSecondFactorCheck(owner);
     await refused(`/api/v1/workspaces/${workspaceId}/api-keys`, {
       name: 'Sneaky',
       scopes: ['channels:read'],
@@ -129,7 +115,7 @@ test('standing feeds need a fresh second factor, tell the other admins, and paus
   await test.step('a webhook endpoint', async () => {
     await page.goto('/settings/developers/webhooks');
     await expect(page.getByRole('heading', { name: 'Webhooks' })).toBeVisible();
-    await ageSecondFactorCheck(page, owner);
+    ageSecondFactorCheck(owner);
     await refused(`/api/v1/workspaces/${workspaceId}/webhooks`, {
       url: 'https://elsewhere.example.com/hook',
       events: ['member.created'],
@@ -156,7 +142,7 @@ test('standing feeds need a fresh second factor, tell the other admins, and paus
   await test.step('an export destination', async () => {
     await page.goto(`/channels/${channel.id}/export-destinations`);
     await expect(page.getByRole('heading', { name: 'No export destinations yet' })).toBeVisible();
-    await ageSecondFactorCheck(page, owner);
+    ageSecondFactorCheck(owner);
     const before = (await nextMail(request, admin, 'standing_feed_changed', null)).id;
     await page.getByRole('button', { name: 'Add destination' }).click();
     const dialog = page.getByRole('dialog', { name: 'Add export destination' });

@@ -1,6 +1,7 @@
 // Event Webhooks (Phase 7): the minute fan-out and sweep, the `webhooks` Queue consumer and the
 // daily prune. The work itself is in @swarm/engine (webhooks.ts); this wires it to the env.
 import {
+  WEBHOOK_BROKEN_RETRY_SECONDS,
   deliverWebhook,
   fanOutWebhooks,
   mailAdapter,
@@ -68,7 +69,7 @@ export async function consumeWebhooks(
           deliveryId: message.body.deliveryId,
           error: (error as Error).message,
         });
-        message.retry({ delaySeconds: 30 });
+        message.retry({ delaySeconds: WEBHOOK_BROKEN_RETRY_SECONDS });
       }
     }),
   );

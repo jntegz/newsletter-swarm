@@ -15,6 +15,7 @@ import {
 } from 'react';
 import { channelsQuery, useChannelFlag, useInstanceFlag, workspaceFlag } from './api/queries';
 import { useSession } from './session';
+import { askToLeave } from './shell/unsaved';
 
 const STORAGE_KEY = 'swarm:channel';
 
@@ -95,9 +96,13 @@ export function CurrentChannelProvider({ children }: { children: ReactNode }) {
 
   const select = useCallback(
     (id: string) => {
-      remember(id);
-      const href = hrefForChannel(pathname, id);
-      if (href) void navigate({ href });
+      // Asked before the choice is recorded: the page would switch under its unsaved work.
+      void askToLeave().then((leave) => {
+        if (!leave) return;
+        remember(id);
+        const href = hrefForChannel(pathname, id);
+        if (href) void navigate({ href, ignoreBlocker: true });
+      });
     },
     [navigate, pathname, remember],
   );

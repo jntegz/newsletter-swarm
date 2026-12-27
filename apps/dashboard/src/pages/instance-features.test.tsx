@@ -127,7 +127,7 @@ describe('one switch', () => {
   it('when saved: says so, with the delay', () => {
     const html = render({ saved: true });
     expect(html).toContain('Saved.');
-    expect(html).toContain('up to a minute');
+    expect(html).toContain('up to 30 seconds');
   });
 
   it('when a save fails: goes back, and says what happened', () => {
@@ -161,7 +161,7 @@ describe('Settings → Instance', () => {
     expect(html).toContain('>Features</h2>');
     for (const group of FEATURE_GROUPS) expect(html).toContain(`>${group.title}</h3>`);
     expect(html.match(/role="switch"/g)).toHaveLength(copy.length);
-    expect(html).toContain('up to a minute');
+    expect(html).toContain('up to 30 seconds');
     expect(html).toContain('up to six minutes on website pages');
     expect(html).toContain('Copilot uses a paid AI service');
     expect(html).not.toContain('nojs_subscribe');

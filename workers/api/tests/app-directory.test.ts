@@ -1,7 +1,6 @@
 // App Directory (Phase 8.12): listings, review by platform staff, the directory, the public
 // endpoint, manifests and community Flow Recipes, with the flag, role and tenancy checks.
 import { env } from 'cloudflare:test';
-import { sha256Hex } from '@swarm/db';
 import {
   newId,
   type AppListing,
@@ -38,11 +37,6 @@ async function flagOn(scope: 'workspace' | 'platform', scopeId: string | null) {
   )
     .bind(newId('featureFlag'), scope, scopeId, Date.now())
     .run();
-  await env.CACHE.delete(`flags:v1:${scopeId ?? '-'}:-`);
-}
-
-async function forgetSession(cookie: string) {
-  await env.CACHE.delete(`sess:v2:${await sha256Hex(cookie.split('=')[1] as string)}`);
 }
 
 /** Makes the operator platform staff; `proved` marks the session as second-factor verified. */
@@ -59,7 +53,6 @@ async function makeStaff(s: Session, proved = true) {
       .bind(Date.now(), s.me.operator.id)
       .run();
   }
-  await forgetSession(s.cookie);
 }
 
 async function uploadImage(s: Session, channelId: string): Promise<string> {
@@ -364,7 +357,6 @@ describe('the public endpoint', () => {
   it('follows the platform flag only, is cacheable and shows no private fields', async () => {
     expect((await call('GET', '/api/v1/public/apps', { origin: null })).status).toBe(404);
     await flagOn('platform', null);
-    await env.CACHE.delete('flags:v1:-:-');
     try {
       const res = await call('GET', '/api/v1/public/apps', { origin: null });
       expect(res.headers.get('cache-control')).toContain('max-age=300');
@@ -385,7 +377,6 @@ describe('the public endpoint', () => {
       await env.DB.prepare(
         "DELETE FROM feature_flags WHERE key = 'app_directory' AND scope = 'platform'",
       ).run();
-      await env.CACHE.delete('flags:v1:-:-');
     }
   });
 

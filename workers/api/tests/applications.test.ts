@@ -81,8 +81,6 @@ describe('connecting Shorthop', () => {
     )
       .bind(`ff_apps_${owner.workspaceId}`, owner.workspaceId)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:-`);
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${channelId}`);
   });
 
   it('is for admins, and refuses a wrong key without saving', async () => {

@@ -40,7 +40,7 @@ import * as Icon from '../icons';
 import { useSession } from '../session';
 import { formatDateTime, numberFormat } from './common';
 import { SUSPENSION_TEXT, confirmable } from './feed-suspension';
-import { formError, useStepUp } from './StepUp';
+import { ActionError, formError, useStepUp } from './StepUp';
 import {
   AdminsOnly,
   DELIVERY_STATUS,
@@ -243,7 +243,7 @@ function EndpointSummary({ endpoint }: { endpoint: WebhookEndpoint }) {
       <p role="status" className="text-[13px] text-success empty:hidden">
         {notice}
       </p>
-      {failure && <ErrorNotice message={failure.message} />}
+      <ActionError error={failure} />
 
       <EndpointDialog open={editing} endpoint={endpoint} onClose={() => setEditing(false)} />
       <SecretDialog secret={secret} onClose={() => setSecret(null)} />

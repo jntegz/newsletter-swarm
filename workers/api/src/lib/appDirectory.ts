@@ -11,7 +11,7 @@ import {
   type RecipeRemoval,
   type RecipeSubmission,
 } from '@swarm/domain';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { ApiError } from '@swarm/runtime';
 import { requireAuth } from './access';
 import { clientIp, env, type AppContext, type AuthContext } from './context';
@@ -22,7 +22,7 @@ export const DIRECTORY_OFF = 'The App Directory is not available.';
 /** Refuses with feature_disabled (404) when app_directory is off for the workspace. */
 export async function requireDirectoryFlag(c: AppContext, workspaceId: string): Promise<void> {
   const e = env(c);
-  const on = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('app_directory', {
+  const on = await cachedFlags(e).enabled('app_directory', {
     workspaceId,
   });
   if (!on) throw new ApiError('feature_disabled', DIRECTORY_OFF);
@@ -31,7 +31,7 @@ export async function requireDirectoryFlag(c: AppContext, workspaceId: string): 
 /** The public endpoint follows the platform-scope value only. */
 export async function directoryPublic(c: AppContext): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('app_directory', {});
+  return cachedFlags(e).enabled('app_directory', {});
 }
 
 /**

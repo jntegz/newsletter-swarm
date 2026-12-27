@@ -49,6 +49,23 @@ async function seed(sentAgoMs = 60_000) {
 const fetchTrack = (path: string, init: RequestInit = {}) =>
   SELF.fetch(`https://link.swarm.test${path}`, { redirect: 'manual', ...init });
 
+/**
+ * The same seed as the send worker leaves it for a moment: the email is out, and its Delivery not
+ * recorded. `record` writes it.
+ */
+async function seedUnrecorded(sentAgoMs = 0) {
+  const s = await seed();
+  await env.DB.prepare('DELETE FROM deliveries WHERE id = ?1').bind(s.delivery).run();
+  const delivery = newId('delivery', Date.now() - sentAgoMs);
+  const record = () =>
+    env.DB.prepare(
+      `INSERT INTO deliveries (id, broadcast_id, channel_id, member_id, email, status, sent_at) VALUES (?1, ?2, ?3, ?4, ?5, 'sent', ?6)`,
+    )
+      .bind(delivery, s.broadcast, s.channel, s.member, s.email, Date.now())
+      .run();
+  return { ...s, delivery, record };
+}
+
 /** Recording runs in waitUntil, after the response; poll briefly for it. */
 async function eventually<T>(read: () => Promise<T>, ok: (value: T) => boolean): Promise<T> {
   for (let i = 0; i < 50; i++) {
@@ -297,5 +314,61 @@ describe('unsubscribe', () => {
         .status,
     ).toBe(404);
     expect(await status(s.member)).toBe('active');
+  });
+});
+
+describe('an email that is not recorded yet', () => {
+  it('regression: its links work', async () => {
+    const s = await seedUnrecorded();
+    const token = await trackToken(trackKeys, { d: s.delivery, l: s.link });
+    const res = await fetchTrack(`/c/${token}`, { headers: { 'user-agent': chrome } });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('https://essay.example/read?a=1');
+  });
+
+  it('its links still redirect only on their own publication’s link domain', async () => {
+    const [mine, theirs] = [await seedUnrecorded(), await seedUnrecorded()];
+    const domain = `click-${crypto.randomUUID().slice(0, 8)}.example`;
+    await env.DB.prepare(
+      `INSERT INTO sending_domains (id, workspace_id, channel_id, domain, kind, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, 'link', 'verified', 0, 0)`,
+    )
+      .bind(newId('sendingDomain'), mine.workspace, mine.channel, domain)
+      .run();
+    const follow = async (s: typeof mine) =>
+      SELF.fetch(
+        `https://${domain}/c/${await trackToken(trackKeys, { d: s.delivery, l: s.link })}`,
+        { redirect: 'manual' },
+      );
+    expect((await follow(mine)).status).toBe(302);
+    expect((await follow(theirs)).status).toBe(404);
+  });
+
+  it('a link of an email nobody recorded within minutes does not work', async () => {
+    const s = await seedUnrecorded(20 * 60_000);
+    const token = await trackToken(trackKeys, { d: s.delivery, l: s.link });
+    expect((await fetchTrack(`/c/${token}`)).status).toBe(404);
+  });
+
+  it('regression: unsubscribing says to try again, and then works', async () => {
+    const s = await seedUnrecorded();
+    const path = `/u/${await unsubscribeCode(unsubscribeKeys, s.delivery)}`;
+    const oneClick = {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'List-Unsubscribe=One-Click',
+    };
+    for (const early of [await fetchTrack(path), await fetchTrack(path, oneClick)]) {
+      expect(early.status).toBe(503);
+      expect(early.headers.get('retry-after')).toBe('60');
+      expect(await early.text()).toContain('Try again in a minute');
+    }
+    await s.record();
+    expect((await fetchTrack(path)).status).toBe(200);
+    expect((await fetchTrack(path, oneClick)).status).toBe(200);
+    const member = await env.DB.prepare('SELECT status FROM members WHERE id = ?1')
+      .bind(s.member)
+      .first<{ status: string }>();
+    expect(member?.status).toBe('unsubscribed');
   });
 });

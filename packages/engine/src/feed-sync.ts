@@ -642,19 +642,38 @@ export function digestSlotDue(
   return slot > schedule.since && (lastDispatchAt === null || lastDispatchAt < slot);
 }
 
-/** Why the source may not release a Dispatch now, or null when it may. */
-async function releaseBlocked(
+/** When a source last released a Dispatch, and how many it did in the last day. */
+interface Released {
+  last: number | null;
+  today: number;
+}
+
+/** `Released` for each of `sourceIds` that has released anything. */
+async function releasedBy(
   db: D1Database,
-  source: FeedSourceRow,
+  sourceIds: readonly string[],
   now: number,
-): Promise<string | null> {
-  const caps = await first<{ last: number | null; today: number }>(
+): Promise<Map<string, Released>> {
+  if (!sourceIds.length) return new Map();
+  const rows = await all<Released & { id: string }>(
     db,
-    `SELECT max(dispatched_at) AS last, count(DISTINCT CASE WHEN dispatched_at > ?2 THEN dispatched_at END) AS today
-       FROM feed_items WHERE feed_source_id = ?1 AND dispatched_at IS NOT NULL`,
-    source.id,
+    `SELECT feed_source_id AS id, max(dispatched_at) AS last,
+            count(DISTINCT CASE WHEN dispatched_at > ?2 THEN dispatched_at END) AS today
+       FROM feed_items
+      WHERE feed_source_id IN (SELECT value FROM json_each(?1)) AND dispatched_at IS NOT NULL
+      GROUP BY feed_source_id`,
+    JSON.stringify(sourceIds),
     now - DAY,
   );
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
+/** Why the source may not release a Dispatch now, or null when it may. */
+function releaseBlocked(
+  source: FeedSourceRow,
+  released: Released | undefined,
+  now: number,
+): string | null {
   if (source.grouping === 'digest' && source.digest_weekdays_json && source.digest_time) {
     const due = digestSlotDue(
       now,
@@ -664,12 +683,14 @@ async function releaseBlocked(
         zone: source.timezone,
         since: source.digest_since ?? 0,
       },
-      caps?.last ?? null,
+      released?.last ?? null,
     );
     if (!due) return 'not its day';
   }
-  if ((caps?.today ?? 0) >= source.max_per_day) return 'daily cap';
-  if (caps?.last && now - caps.last < Math.max(1, source.min_gap_minutes) * MINUTE) return 'gap';
+  if ((released?.today ?? 0) >= source.max_per_day) return 'daily cap';
+  if (released?.last && now - released.last < Math.max(1, source.min_gap_minutes) * MINUTE) {
+    return 'gap';
+  }
   if (
     source.mode === 'send' &&
     inQuietWindow(now, { start: source.quiet_start, end: source.quiet_end, zone: source.timezone })
@@ -787,7 +808,8 @@ async function releaseOne(
 ): Promise<string | null> {
   const { db } = deps;
   if (source.status !== 'active') return null;
-  if (await releaseBlocked(db, source, now)) return null;
+  const released = await releasedBy(db, [source.id], now);
+  if (releaseBlocked(source, released.get(source.id), now)) return null;
   const items = await waitingItems(db, source);
   if (!items.length) return null;
   const template = await templateDocument(db, source, channel.workspace_id);
@@ -1194,21 +1216,24 @@ export async function runFeedSync(
   // Least recently looked at first, and a few per workspace: sources whose items are held back
   // (quiet window, caps, digest day) stay eligible, and would otherwise take the same window
   // every minute while other sources' items wait.
-  const waiting = await all<{ id: string; channel_id: string; workspace_id: string }>(
+  const waiting = await all<FeedSourceRow & { workspace_id: string; total: number }>(
     db,
     `WITH waiting AS (
-       SELECT fs.id, fs.channel_id, c.workspace_id, COALESCE(fs.release_checked_at, 0) AS visited,
+       SELECT fs.*, c.workspace_id, COALESCE(fs.release_checked_at, 0) AS visited,
+              count(*) OVER () AS total,
               row_number() OVER (PARTITION BY c.workspace_id
                                  ORDER BY COALESCE(fs.release_checked_at, 0), fs.id) AS n
          FROM feed_sources fs JOIN channels c ON c.id = fs.channel_id
         WHERE fs.status = 'active' AND (fs.lock_until IS NULL OR fs.lock_until <= ?1) AND c.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM feed_items fi WHERE fi.feed_source_id = fs.id AND fi.status = 'new'))
-     SELECT id, channel_id, workspace_id FROM waiting WHERE n <= ?3 ORDER BY visited, id LIMIT ?2`,
+     SELECT * FROM waiting WHERE n <= ?3 ORDER BY visited, id LIMIT ?2`,
     now,
     RELEASES_PER_RUN,
     RELEASES_PER_WORKSPACE,
   );
-  if (waiting.length) {
+  // Only a source left out needs the others marked, to come before them next time. Usually every
+  // one is looked at every minute, and nothing is written for those that have to wait.
+  if (waiting.length && waiting.length < waiting[0]!.total) {
     await run(
       db,
       'UPDATE feed_sources SET release_checked_at = ?2 WHERE id IN (SELECT value FROM json_each(?1))',
@@ -1216,8 +1241,15 @@ export async function runFeedSync(
       now,
     );
   }
+  const released = await releasedBy(
+    db,
+    waiting.map((row) => row.id),
+    now,
+  );
   for (const row of waiting) {
     if (checked.has(row.id)) continue;
+    // Before it is claimed, which costs two writes; releaseOne asks again while it holds it.
+    if (releaseBlocked(row, released.get(row.id), now)) continue;
     try {
       if (!(await enabled(row.workspace_id, row.channel_id))) continue;
       const source = await claimSource(db, row.id, now, false);

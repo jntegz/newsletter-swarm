@@ -8,6 +8,7 @@ import {
   run,
   toIso,
   verifyAuditChainStep,
+  isStoppedBatch,
 } from '@swarm/db';
 import {
   AUDIT_EXPORT_MAX_ROWS,
@@ -151,6 +152,17 @@ workspaces.openapi(
     );
   },
 );
+
+/**
+ * SQL, true while the seat aliased `seats` can stop being an owner's: it isn't one, or the
+ * workspace has another. Part of the change itself, because two owners removing each other both
+ * pass a count made before it.
+ */
+const KEEPS_AN_OWNER_SQL = `(role <> 'owner' OR EXISTS (
+  SELECT 1 FROM seats o WHERE o.workspace_id = seats.workspace_id AND o.role = 'owner'
+     AND o.id <> seats.id))`;
+
+const NEEDS_AN_OWNER = 'A workspace needs at least one owner.';
 
 async function ownerCount(db: D1Database, workspaceId: string): Promise<number> {
   const row = await first<{ n: number }>(
@@ -309,15 +321,21 @@ workspaces.openapi(
       }
     }
     if (seat.role === 'owner' && role !== 'owner' && (await ownerCount(e.DB, workspaceId)) <= 1) {
-      throw new ApiError('conflict', 'A workspace needs at least one owner.');
+      throw new ApiError('conflict', NEEDS_AN_OWNER);
     }
-    await run(
+    // Only from the role read above: what this person may change was decided from it.
+    const changed = await first(
       e.DB,
-      'UPDATE seats SET role = ?1, updated_at = ?2 WHERE id = ?3',
+      `UPDATE seats SET role = ?1, updated_at = ?2
+        WHERE id = ?3 AND role = ?4 AND (?1 = 'owner' OR ${KEEPS_AN_OWNER_SQL}) RETURNING id`,
       role,
       Date.now(),
       seatId,
+      seat.role,
     );
+    if (!changed) {
+      throw new ApiError('conflict', 'The team changed meanwhile. Reload and try again.');
+    }
     // Roles are read on every request, so the change applies at once; rotating the teammate's
     // sessions also leaves nothing for a token taken before it.
     const sessionsEnded =
@@ -481,11 +499,16 @@ workspaces.openapi(
     const { auth, seat, leaving } = await removableSeat(c, workspaceId, seatId);
     const e = env(c);
     if (seat.role === 'owner' && (await ownerCount(e.DB, workspaceId)) <= 1) {
-      throw new ApiError('conflict', 'A workspace needs at least one owner.');
+      throw new ApiError('conflict', NEEDS_AN_OWNER);
     }
     const now = Date.now();
     const access = await accessOf(e.DB, workspaceId, seat.operator_id, now);
     await batch(e.DB, [
+      // Stops the batch when the seat isn't what it was, or has become the last owner's.
+      e.DB.prepare(
+        `UPDATE seats SET role = CASE WHEN role = ?2 AND ${KEEPS_AN_OWNER_SQL} THEN role END
+          WHERE id = ?1`,
+      ).bind(seatId, seat.role),
       e.DB.prepare('DELETE FROM seats WHERE id = ?1').bind(seatId),
       e.DB.prepare(
         'DELETE FROM channel_roles WHERE operator_id = ?1 AND channel_id IN (SELECT id FROM channels WHERE workspace_id = ?2)',
@@ -496,7 +519,10 @@ workspaces.openapi(
           WHERE workspace_id = ?2 AND created_by = ?3 AND revoked_at IS NULL`,
       ).bind(now, workspaceId, seat.operator_id),
       ...access.grants.flatMap((grant) => revokeGrantStatements(e.DB, grant.id, now)),
-    ]);
+    ]).catch((error: unknown) => {
+      if (!isStoppedBatch(error, 'seats.role')) throw error;
+      throw new ApiError('conflict', 'The team changed meanwhile. Reload and try again.');
+    });
     const ip = ipPrefix(clientIp(c));
     await appendAudit(e.DB, {
       workspaceId,

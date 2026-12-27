@@ -9,71 +9,95 @@ import {
   createRouter,
   redirect,
   useNavigate,
+  type RouteComponent,
 } from '@tanstack/react-router';
-import { Suspense, lazy, type ReactNode } from 'react';
+import { Suspense, type ReactNode } from 'react';
 import { LoadingRows } from '@swarm/ui/components';
 import { AppShell } from './AppShell';
 import { meQuery } from './api/queries';
-import { OverviewPage } from './Overview';
-import { CheckEmailPage, ContinuePage, InvitePage, SignInPage, UndoFactorPage } from './pages/Auth';
-import { InstanceSettingsPage } from './pages/InstanceSettings';
-import { SecondFactorPage } from './pages/SecondFactor';
-import { SecuritySettings } from './pages/Security';
-import { BroadcastPage } from './pages/Broadcast';
-import { CaptureFormsPage } from './pages/CaptureForms';
-import { ChannelSettingsPage, ChannelsPage, NewChannelPage } from './pages/Channels';
-import { CirclePage, NewCirclePage } from './pages/CircleBuilder';
-import { CirclesPage } from './pages/Circles';
-import { DispatchesPage } from './pages/Dispatches';
 import { postsListSearch } from './pages/posts-list';
-import { FlowInboxRulesPage } from './pages/FlowInboxRules';
-import { FlowsPage } from './pages/Flows';
-import { TemplatesPage } from './pages/Templates';
-import { MediaPage } from './pages/Media';
-import { MembersPage } from './pages/Members';
 import { memberListSearch } from './pages/member-views';
-import { SendingSettingsPage } from './pages/Sending';
-import { DeliverabilityPage } from './pages/Deliverability';
-import { FeedSyncPage } from './pages/FeedSync';
-import { SiteAnalyticsPage } from './pages/SiteAnalytics';
-import { SiteAuthors } from './pages/SiteAuthors';
-import { SiteDomains } from './pages/SiteDomains';
-import { GoodsPage } from './pages/Goods';
-import { PartnersPage, SponsorsPage } from './pages/Partners';
-import { SiteLinkHub } from './pages/LinkHub';
-import {
-  SiteBotRules,
-  SiteBranding,
-  SiteCookies,
-  SiteImport,
-  SiteGeneral,
-  SiteNavigation,
-  SiteRedirects,
-  SiteSeo,
-  SiteStudioLayout,
-} from './pages/SiteStudio';
 import { WithChannel } from './pages/common';
-import { CouponsPage } from './pages/Coupons';
-import { GateSettingsPage } from './pages/GateSettings';
-import { GiftPassesPage, PledgesPage } from './pages/GiftsPledges';
-import { EditLevelPage, NewLevelPage } from './pages/LevelEditor';
-import { LevelsPage, MembershipsLayout } from './pages/Memberships';
-import { PaymentsSettings } from './pages/Payments';
-import { RevenuePage } from './pages/Revenue';
-import {
-  AuditSettings,
-  SessionsSettings,
-  SettingsLayout,
-  TeamSettings,
-  WorkspaceSettings,
-} from './pages/Settings';
-import { ApiKeysSettings, DevelopersLayout } from './pages/Developers';
-import { OAuthAppsSettings } from './pages/OAuthApps';
-import { OAuthConsentPage, stashConsentParams, stashedConsentParams } from './pages/OAuthConsent';
-import { GrowthLayout } from './growth/Layout';
+import { stashConsentParams, stashedConsentParams } from './pages/consent-params';
 import { SessionProvider } from './session';
-import { PREVIEW_STATES, type PreviewState } from './preview';
+import { PREVIEW_STATES, type PreviewState } from './preview-states';
 import { RouteError, RouteNotFound } from './shell/RouteError';
+import { lazyPage } from './shell/lazyPage';
+
+// Every page is its own file, loaded when it is opened: signing in doesn't download the other
+// fifty. The router loads one before it shows it, and early when its link is pointed at.
+const OverviewPage = lazyPage(() => import('./Overview'), 'OverviewPage');
+const CheckEmailPage = lazyPage(() => import('./pages/Auth'), 'CheckEmailPage');
+const ContinuePage = lazyPage(() => import('./pages/Auth'), 'ContinuePage');
+const InvitePage = lazyPage(() => import('./pages/Auth'), 'InvitePage');
+const SignInPage = lazyPage(() => import('./pages/Auth'), 'SignInPage');
+const UndoFactorPage = lazyPage(() => import('./pages/Auth'), 'UndoFactorPage');
+const InstanceSettingsPage = lazyPage(
+  () => import('./pages/InstanceSettings'),
+  'InstanceSettingsPage',
+);
+const SecondFactorPage = lazyPage(() => import('./pages/SecondFactor'), 'SecondFactorPage');
+const SecuritySettings = lazyPage(() => import('./pages/Security'), 'SecuritySettings');
+const BroadcastPage = lazyPage(() => import('./pages/Broadcast'), 'BroadcastPage');
+const CaptureFormsPage = lazyPage(() => import('./pages/CaptureForms'), 'CaptureFormsPage');
+const ChannelSettingsPage = lazyPage(() => import('./pages/Channels'), 'ChannelSettingsPage');
+const ChannelsPage = lazyPage(() => import('./pages/Channels'), 'ChannelsPage');
+const NewChannelPage = lazyPage(() => import('./pages/Channels'), 'NewChannelPage');
+const CirclePage = lazyPage(() => import('./pages/CircleBuilder'), 'CirclePage');
+const NewCirclePage = lazyPage(() => import('./pages/CircleBuilder'), 'NewCirclePage');
+const CirclesPage = lazyPage(() => import('./pages/Circles'), 'CirclesPage');
+const DispatchesPage = lazyPage(() => import('./pages/Dispatches'), 'DispatchesPage');
+const FlowInboxRulesPage = lazyPage(() => import('./pages/FlowInboxRules'), 'FlowInboxRulesPage');
+const FlowsPage = lazyPage(() => import('./pages/Flows'), 'FlowsPage');
+const TemplatesPage = lazyPage(() => import('./pages/Templates'), 'TemplatesPage');
+const MediaPage = lazyPage(() => import('./pages/Media'), 'MediaPage');
+const MembersPage = lazyPage(() => import('./pages/Members'), 'MembersPage');
+const SendingSettingsPage = lazyPage(() => import('./pages/Sending'), 'SendingSettingsPage');
+const DeliverabilityPage = lazyPage(() => import('./pages/Deliverability'), 'DeliverabilityPage');
+const FeedSyncPage = lazyPage(() => import('./pages/FeedSync'), 'FeedSyncPage');
+const SiteAnalyticsPage = lazyPage(() => import('./pages/SiteAnalytics'), 'SiteAnalyticsPage');
+const SiteAuthors = lazyPage(() => import('./pages/SiteAuthors'), 'SiteAuthors');
+const SiteDomains = lazyPage(() => import('./pages/SiteDomains'), 'SiteDomains');
+const GoodsPage = lazyPage(() => import('./pages/Goods'), 'GoodsPage');
+const PartnersPage = lazyPage(() => import('./pages/Partners'), 'PartnersPage');
+const SponsorsPage = lazyPage(() => import('./pages/Partners'), 'SponsorsPage');
+const SiteLinkHub = lazyPage(() => import('./pages/LinkHub'), 'SiteLinkHub');
+const SiteBotRules = lazyPage(() => import('./pages/SiteStudio'), 'SiteBotRules');
+const SiteBranding = lazyPage(() => import('./pages/SiteStudio'), 'SiteBranding');
+const SiteCookies = lazyPage(() => import('./pages/SiteStudio'), 'SiteCookies');
+const SiteImport = lazyPage(() => import('./pages/SiteStudio'), 'SiteImport');
+const SiteGeneral = lazyPage(() => import('./pages/SiteStudio'), 'SiteGeneral');
+const SiteNavigation = lazyPage(() => import('./pages/SiteStudio'), 'SiteNavigation');
+const SiteRedirects = lazyPage(() => import('./pages/SiteStudio'), 'SiteRedirects');
+const SiteSeo = lazyPage(() => import('./pages/SiteStudio'), 'SiteSeo');
+const SiteStudioLayout = lazyPage(() => import('./pages/SiteStudio'), 'SiteStudioLayout');
+const CouponsPage = lazyPage(() => import('./pages/Coupons'), 'CouponsPage');
+const GateSettingsPage = lazyPage(() => import('./pages/GateSettings'), 'GateSettingsPage');
+const GiftPassesPage = lazyPage(() => import('./pages/GiftsPledges'), 'GiftPassesPage');
+const PledgesPage = lazyPage(() => import('./pages/GiftsPledges'), 'PledgesPage');
+const EditLevelPage = lazyPage(() => import('./pages/LevelEditor'), 'EditLevelPage');
+const NewLevelPage = lazyPage(() => import('./pages/LevelEditor'), 'NewLevelPage');
+const LevelsPage = lazyPage(() => import('./pages/Memberships'), 'LevelsPage');
+const MembershipsLayout = lazyPage(() => import('./pages/Memberships'), 'MembershipsLayout');
+const PaymentsSettings = lazyPage(() => import('./pages/Payments'), 'PaymentsSettings');
+const RevenuePage = lazyPage(() => import('./pages/Revenue'), 'RevenuePage');
+const AuditSettings = lazyPage(() => import('./pages/Settings'), 'AuditSettings');
+const SessionsSettings = lazyPage(() => import('./pages/Settings'), 'SessionsSettings');
+const SettingsLayout = lazyPage(() => import('./pages/Settings'), 'SettingsLayout');
+const TeamSettings = lazyPage(() => import('./pages/Settings'), 'TeamSettings');
+const WorkspaceSettings = lazyPage(() => import('./pages/Settings'), 'WorkspaceSettings');
+const ApiKeysSettings = lazyPage(() => import('./pages/Developers'), 'ApiKeysSettings');
+const DevelopersLayout = lazyPage(() => import('./pages/Developers'), 'DevelopersLayout');
+const OAuthAppsSettings = lazyPage(() => import('./pages/OAuthApps'), 'OAuthAppsSettings');
+const OAuthConsentPage = lazyPage(() => import('./pages/OAuthConsent'), 'OAuthConsentPage');
+const GrowthLayout = lazyPage(() => import('./growth/Layout'), 'GrowthLayout');
+
+/**
+ * A route that hands its address to `page`, so the router loads the page's code with the route. The
+ * page drops its `preload` once it is loaded, hence a getter.
+ */
+const loads = (page: Pick<RouteComponent, 'preload'>, component: () => ReactNode): RouteComponent =>
+  Object.defineProperty(component, 'preload', { get: () => page.preload });
 
 /** Only same-site paths are accepted as a place to return to after sign-in. */
 const safePath = (value: unknown) =>
@@ -108,7 +132,7 @@ const signInRoute = createRoute({
       error: text(search.error),
       email: text(search.email),
     }),
-  component: function SignIn() {
+  component: loads(SignInPage, function SignIn() {
     const search = signInRoute.useSearch();
     return (
       <SignInPage
@@ -117,27 +141,27 @@ const signInRoute = createRoute({
         {...(search.email ? { email: search.email } : {})}
       />
     );
-  },
+  }),
 });
 
 const checkEmailRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/sign-in/check-email',
   validateSearch: (search: Record<string, unknown>) => compact({ email: text(search.email) }),
-  component: function CheckEmail() {
+  component: loads(CheckEmailPage, function CheckEmail() {
     const { email } = checkEmailRoute.useSearch();
     return <CheckEmailPage {...(email ? { email } : {})} />;
-  },
+  }),
 });
 
 const continueRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/sign-in/continue',
   validateSearch: (search: Record<string, unknown>) => compact({ return: safePath(search.return) }),
-  component: function Continue() {
+  component: loads(ContinuePage, function Continue() {
     const search = continueRoute.useSearch();
     return <ContinuePage {...(search.return ? { returnTo: search.return } : {})} />;
-  },
+  }),
 });
 
 const undoFactorRoute = createRoute({
@@ -150,10 +174,10 @@ const secondFactorRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/sign-in/verify',
   validateSearch: (search: Record<string, unknown>) => compact({ return: safePath(search.return) }),
-  component: function SecondFactor() {
+  component: loads(SecondFactorPage, function SecondFactor() {
     const search = secondFactorRoute.useSearch();
     return <SecondFactorPage {...(search.return ? { returnTo: search.return } : {})} />;
-  },
+  }),
 });
 
 const inviteRoute = createRoute({
@@ -200,7 +224,7 @@ const oauthConsentRoute = createRoute({
       throw redirect({ to: '/sign-in', search: { return: '/oauth/consent' } });
     }
   },
-  component: function OAuthConsentRoute() {
+  component: loads(OAuthConsentPage, function OAuthConsentRoute() {
     const search = oauthConsentRoute.useSearch();
     const params =
       search.client_id && search.redirect_uri
@@ -216,7 +240,7 @@ const oauthConsentRoute = createRoute({
       );
     }
     return <OAuthConsentPage params={params} />;
-  },
+  }),
 });
 
 const appRoute = createRoute({
@@ -239,6 +263,8 @@ const appRoute = createRoute({
       </AppShell>
     </SessionProvider>
   ),
+  // Nothing to draw before the session is known: the rail and the page come together.
+  pendingComponent: () => null,
   // An address under the app that matches no page keeps the rail and the top bar.
   notFoundComponent: RouteNotFound,
 });
@@ -250,7 +276,7 @@ const overviewRoute = createRoute({
     PREVIEW_STATES.some((s) => s.id === search.preview)
       ? { preview: search.preview as PreviewState }
       : {},
-  component: function OverviewRoute() {
+  component: loads(OverviewPage, function OverviewRoute() {
     // No ?preview= shows the workspace's own data; a preview state shows sample data.
     const { preview } = overviewRoute.useSearch();
     const navigate = useNavigate();
@@ -262,7 +288,7 @@ const overviewRoute = createRoute({
         }
       />
     );
-  },
+  }),
 });
 
 const channelsRoute = createRoute({
@@ -278,14 +304,14 @@ const newChannelRoute = createRoute({
 const channelRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/channels/$channelId',
-  component: function ChannelRoute() {
+  component: loads(ChannelSettingsPage, function ChannelRoute() {
     const { channelId } = channelRoute.useParams();
     return <ChannelSettingsPage channelId={channelId} />;
-  },
+  }),
 });
 
 // The editor (and TipTap) loads on first use, keeping it out of the main bundle.
-const EditorPage = lazy(() => import('./pages/Editor').then((m) => ({ default: m.EditorPage })));
+const EditorPage = lazyPage(() => import('./pages/Editor'), 'EditorPage');
 
 /** ?channel=<id> picks the Channel on the Dispatches and Members pages. */
 const channelSearch = (search: Record<string, unknown>) =>
@@ -299,38 +325,38 @@ const channelSearch = (search: Record<string, unknown>) =>
 const sendingRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/channels/$channelId/sending',
-  component: function SendingRoute() {
+  component: loads(SendingSettingsPage, function SendingRoute() {
     const { channelId } = sendingRoute.useParams();
     return <SendingSettingsPage channelId={channelId} />;
-  },
+  }),
 });
 
 const deliverabilityRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/channels/$channelId/deliverability',
-  component: function DeliverabilityRoute() {
+  component: loads(DeliverabilityPage, function DeliverabilityRoute() {
     const { channelId } = deliverabilityRoute.useParams();
     return <DeliverabilityPage channelId={channelId} />;
-  },
+  }),
 });
 
 // Feed Sync (Phase 8): feeds that become Dispatches.
 const feedSyncRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/channels/$channelId/feeds',
-  component: function FeedSyncRoute() {
+  component: loads(FeedSyncPage, function FeedSyncRoute() {
     const { channelId } = feedSyncRoute.useParams();
     return <FeedSyncPage key={channelId} channelId={channelId} />;
-  },
+  }),
 });
 
 const mediaRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/channels/$channelId/media',
-  component: function MediaRoute() {
+  component: loads(MediaPage, function MediaRoute() {
     const { channelId } = mediaRoute.useParams();
     return <MediaPage channelId={channelId} />;
-  },
+  }),
 });
 
 const dispatchesRoute = createRoute({
@@ -342,10 +368,10 @@ const dispatchesRoute = createRoute({
     ...channelSearch(search),
     ...postsListSearch(search),
   }),
-  component: function DispatchesRoute() {
+  component: loads(DispatchesPage, function DispatchesRoute() {
     const { channel, ...filters } = dispatchesRoute.useSearch();
     return <DispatchesPage channelId={channel} filters={filters} />;
-  },
+  }),
 });
 
 const dispatchRoute = createRoute({
@@ -373,10 +399,10 @@ const dispatchRoute = createRoute({
 const broadcastRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/broadcasts/$broadcastId',
-  component: function BroadcastRoute() {
+  component: loads(BroadcastPage, function BroadcastRoute() {
     const { broadcastId } = broadcastRoute.useParams();
     return <BroadcastPage broadcastId={broadcastId} />;
-  },
+  }),
 });
 
 // The list's filters live in the URL (pages/member-views.ts), so a view can be bookmarked.
@@ -384,19 +410,19 @@ const membersRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/members',
   validateSearch: memberListSearch,
-  component: function MembersRoute() {
+  component: loads(MembersPage, function MembersRoute() {
     const search = membersRoute.useSearch();
     return <MembersPage channelId={search.channel} search={search} />;
-  },
+  }),
 });
 
 const circlesRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/circles',
   validateSearch: channelSearch,
-  component: function CirclesRoute() {
+  component: loads(CirclesPage, function CirclesRoute() {
     return <CirclesPage channelId={circlesRoute.useSearch().channel} />;
-  },
+  }),
 });
 const newCircleRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -412,21 +438,21 @@ const newCircleRoute = createRoute({
           : undefined,
     }),
   }),
-  component: function NewCircleRoute() {
+  component: loads(NewCirclePage, function NewCircleRoute() {
     const search = newCircleRoute.useSearch();
     return <NewCirclePage channelId={search.channel} forPost={search.post} />;
-  },
+  }),
 });
 const circleRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/circles/$circleId',
-  component: function CircleRoute() {
+  component: loads(CirclePage, function CircleRoute() {
     return <CirclePage circleId={circleRoute.useParams().circleId} />;
-  },
+  }),
 });
 
 // Phase 8: Rosters (flag rosters).
-const RostersPage = lazy(() => import('./pages/Rosters').then((m) => ({ default: m.RostersPage })));
+const RostersPage = lazyPage(() => import('./pages/Rosters'), 'RostersPage');
 const rostersRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/rosters',
@@ -440,22 +466,16 @@ const rostersRoute = createRoute({
   },
 });
 
-const MemberImportPage = lazy(() =>
-  import('./pages/MemberImport').then((m) => ({ default: m.MemberImportPage })),
+const MemberImportPage = lazyPage(() => import('./pages/MemberImport'), 'MemberImportPage');
+const MemberSettingsPage = lazyPage(() => import('./pages/MemberSettings'), 'MemberSettingsPage');
+const ExportDestinationsPage = lazyPage(
+  () => import('./pages/ExportDestinations'),
+  'ExportDestinationsPage',
 );
-const MemberSettingsPage = lazy(() =>
-  import('./pages/MemberSettings').then((m) => ({ default: m.MemberSettingsPage })),
-);
-const ExportDestinationsPage = lazy(() =>
-  import('./pages/ExportDestinations').then((m) => ({ default: m.ExportDestinationsPage })),
-);
-const PrivacySettings = lazy(() =>
-  import('./pages/PrivacyCenter').then((m) => ({ default: m.PrivacySettings })),
-);
-const EngagementRetentionSettings = lazy(() =>
-  import('./pages/EngagementRetention').then((m) => ({
-    default: m.EngagementRetentionSettings,
-  })),
+const PrivacySettings = lazyPage(() => import('./pages/PrivacyCenter'), 'PrivacySettings');
+const EngagementRetentionSettings = lazyPage(
+  () => import('./pages/EngagementRetention'),
+  'EngagementRetentionSettings',
 );
 
 const memberImportRoute = createRoute({
@@ -508,17 +528,15 @@ const exportDestinationsRoute = createRoute({
 });
 
 // Capture forms: the list per Channel, and the builder (loaded on first use).
-const FormBuilderPage = lazy(() =>
-  import('./pages/FormBuilder').then((m) => ({ default: m.FormBuilderPage })),
-);
+const FormBuilderPage = lazyPage(() => import('./pages/FormBuilder'), 'FormBuilderPage');
 const formsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/forms',
   validateSearch: channelSearch,
-  component: function FormsRoute() {
+  component: loads(CaptureFormsPage, function FormsRoute() {
     const { channel } = formsRoute.useSearch();
     return <CaptureFormsPage channelId={channel} />;
-  },
+  }),
 });
 const formRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -534,7 +552,7 @@ const formRoute = createRoute({
 });
 
 // Site Studio: /site picks a Channel, then /site/<channel>/<tab>. Pages load the editor lazily.
-const SitePages = lazy(() => import('./pages/SitePages'));
+const SitePages = lazyPage(() => import('./pages/SitePages'), 'default');
 const siteIndexRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/site',
@@ -555,9 +573,9 @@ const siteIndexRoute = createRoute({
 const siteRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/site/$channelId',
-  component: function SiteRoute() {
+  component: loads(SiteStudioLayout, function SiteRoute() {
     return <SiteStudioLayout channelId={siteRoute.useParams().channelId} />;
-  },
+  }),
 });
 const siteHomeRoute = createRoute({
   getParentRoute: () => siteRoute,
@@ -566,22 +584,22 @@ const siteHomeRoute = createRoute({
     throw redirect({ to: '/site/$channelId/general', params });
   },
 });
-const siteTab = <P extends `/${string}`>(path: P, component: () => ReactNode) =>
+const siteTab = <P extends `/${string}`>(path: P, component: RouteComponent) =>
   createRoute({ getParentRoute: () => siteRoute, path, component });
-const lazyPage = (node: ReactNode) => (
+const sitePage = (node: ReactNode) => (
   <Suspense fallback={<LoadingRows label="Loading pages" rows={4} />}>{node}</Suspense>
 );
-const sitePagesRoute = siteTab('/pages', () => lazyPage(<SitePages view="list" />));
-const siteAboutRoute = siteTab('/pages/about', () => lazyPage(<SitePages view="about" />));
+const sitePagesRoute = siteTab('/pages', () => sitePage(<SitePages view="list" />));
+const siteAboutRoute = siteTab('/pages/about', () => sitePage(<SitePages view="about" />));
 const sitePageRoute = createRoute({
   getParentRoute: () => siteRoute,
   path: '/pages/$pageId',
   component: function SitePageRoute() {
-    return lazyPage(<SitePages view="page" pageId={sitePageRoute.useParams().pageId} />);
+    return sitePage(<SitePages view="page" pageId={sitePageRoute.useParams().pageId} />);
   },
 });
 // Website → Design (flag site_templates): the studio and its editor load only when opened.
-const SiteDesign = lazy(() => import('./design/DesignStudio'));
+const SiteDesign = lazyPage(() => import('./design/DesignStudio'), 'default');
 const DESIGN_PANELS = ['template', 'style', 'sections', 'code'] as const;
 const siteDesignRoute = createRoute({
   getParentRoute: () => siteRoute,
@@ -638,26 +656,26 @@ const goodsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/goods',
   validateSearch: channelSearch,
-  component: function GoodsRoute() {
+  component: loads(GoodsPage, function GoodsRoute() {
     return <GoodsPage channelId={goodsRoute.useSearch().channel} />;
-  },
+  }),
 });
 
 const partnersRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/partners',
   validateSearch: channelSearch,
-  component: function PartnersRoute() {
+  component: loads(PartnersPage, function PartnersRoute() {
     return <PartnersPage channelId={partnersRoute.useSearch().channel} />;
-  },
+  }),
 });
 const sponsorsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/sponsors',
   validateSearch: channelSearch,
-  component: function SponsorsRoute() {
+  component: loads(SponsorsPage, function SponsorsRoute() {
     return <SponsorsPage channelId={sponsorsRoute.useSearch().channel} />;
-  },
+  }),
 });
 
 // Memberships: /memberships picks a Channel, then /memberships/<channel>/<tab>.
@@ -683,9 +701,9 @@ const membershipsIndexRoute = createRoute({
 const membershipsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/memberships/$channelId',
-  component: function MembershipsRoute() {
+  component: loads(MembershipsLayout, function MembershipsRoute() {
     return <MembershipsLayout channelId={membershipsRoute.useParams().channelId} />;
-  },
+  }),
 });
 const membershipsHomeRoute = createRoute({
   getParentRoute: () => membershipsRoute,
@@ -694,15 +712,15 @@ const membershipsHomeRoute = createRoute({
     throw redirect({ to: '/memberships/$channelId/levels', params });
   },
 });
-const membershipsTab = <P extends `/${string}`>(path: P, component: () => ReactNode) =>
+const membershipsTab = <P extends `/${string}`>(path: P, component: RouteComponent) =>
   createRoute({ getParentRoute: () => membershipsRoute, path, component });
 const levelRoute = createRoute({
   getParentRoute: () => membershipsRoute,
   path: '/levels/$levelId',
-  component: function LevelRoute() {
+  component: loads(EditLevelPage, function LevelRoute() {
     const { levelId } = levelRoute.useParams();
     return <EditLevelPage key={levelId} levelId={levelId} />;
-  },
+  }),
 });
 const membershipsChildren = [
   membershipsHomeRoute,
@@ -717,9 +735,7 @@ const membershipsChildren = [
 ];
 
 // Flows: the list per Channel, and the builder (React Flow loads with it, on first use).
-const FlowBuilderPage = lazy(() =>
-  import('./pages/FlowBuilder').then((m) => ({ default: m.FlowBuilderPage })),
-);
+const FlowBuilderPage = lazyPage(() => import('./pages/FlowBuilder'), 'FlowBuilderPage');
 const FLOW_TABS = ['stats', 'runs'] as const;
 const flowsRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -729,18 +745,18 @@ const flowsRoute = createRoute({
     const recipe = FLOW_RECIPES.find((key) => key === search.recipe);
     return { ...channelSearch(search), ...(recipe ? { recipe } : {}) };
   },
-  component: function FlowsRoute() {
+  component: loads(FlowsPage, function FlowsRoute() {
     const { channel, recipe } = flowsRoute.useSearch();
     return <FlowsPage channelId={channel} recipe={recipe} />;
-  },
+  }),
 });
 const flowInboxRulesRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/flows/inbox-rules',
   validateSearch: channelSearch,
-  component: function FlowInboxRulesRoute() {
+  component: loads(FlowInboxRulesPage, function FlowInboxRulesRoute() {
     return <FlowInboxRulesPage channelId={flowInboxRulesRoute.useSearch().channel} />;
-  },
+  }),
 });
 const flowRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -763,28 +779,20 @@ const templatesRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/templates',
   validateSearch: channelSearch,
-  component: function TemplatesRoute() {
+  component: loads(TemplatesPage, function TemplatesRoute() {
     return <TemplatesPage channelId={templatesRoute.useSearch().channel} />;
-  },
+  }),
 });
 // Growth (Phase 6): /growth picks a Channel, then /growth/<channel>/<tab>. Pages load lazily.
-const ChampionsPage = lazy(() =>
-  import('./growth/Champions').then((m) => ({ default: m.ChampionsPage })),
-);
-const AsksPage = lazy(() => import('./growth/Asks').then((m) => ({ default: m.AsksPage })));
-const NewAskPage = lazy(() => import('./growth/Asks').then((m) => ({ default: m.NewAskPage })));
-const AskPage = lazy(() => import('./growth/Asks').then((m) => ({ default: m.AskPage })));
-const JourneysPage = lazy(() =>
-  import('./growth/Journeys').then((m) => ({ default: m.JourneysPage })),
-);
-const JourneyPage = lazy(() =>
-  import('./growth/Journeys').then((m) => ({ default: m.JourneyPage })),
-);
-const SeriesListPage = lazy(() =>
-  import('./growth/Series').then((m) => ({ default: m.SeriesListPage })),
-);
-const SeriesPage = lazy(() => import('./growth/Series').then((m) => ({ default: m.SeriesPage })));
-const FunnelPage = lazy(() => import('./growth/Funnel').then((m) => ({ default: m.FunnelPage })));
+const ChampionsPage = lazyPage(() => import('./growth/Champions'), 'ChampionsPage');
+const AsksPage = lazyPage(() => import('./growth/Asks'), 'AsksPage');
+const NewAskPage = lazyPage(() => import('./growth/Asks'), 'NewAskPage');
+const AskPage = lazyPage(() => import('./growth/Asks'), 'AskPage');
+const JourneysPage = lazyPage(() => import('./growth/Journeys'), 'JourneysPage');
+const JourneyPage = lazyPage(() => import('./growth/Journeys'), 'JourneyPage');
+const SeriesListPage = lazyPage(() => import('./growth/Series'), 'SeriesListPage');
+const SeriesPage = lazyPage(() => import('./growth/Series'), 'SeriesPage');
+const FunnelPage = lazyPage(() => import('./growth/Funnel'), 'FunnelPage');
 const growthLazy = (node: ReactNode) => (
   <Suspense fallback={<LoadingRows label="Loading" rows={4} />}>{node}</Suspense>
 );
@@ -808,9 +816,9 @@ const growthIndexRoute = createRoute({
 const growthRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/growth/$channelId',
-  component: function GrowthRoute() {
+  component: loads(GrowthLayout, function GrowthRoute() {
     return <GrowthLayout channelId={growthRoute.useParams().channelId} />;
-  },
+  }),
 });
 const growthHomeRoute = createRoute({
   getParentRoute: () => growthRoute,
@@ -819,7 +827,7 @@ const growthHomeRoute = createRoute({
     throw redirect({ to: '/growth/$channelId/champions', params });
   },
 });
-const growthTab = <P extends `/${string}`>(path: P, component: () => ReactNode) =>
+const growthTab = <P extends `/${string}`>(path: P, component: RouteComponent) =>
   createRoute({ getParentRoute: () => growthRoute, path, component });
 const askRoute = createRoute({
   getParentRoute: () => growthRoute,
@@ -903,9 +911,9 @@ const paymentsRoute = createRoute({
           : undefined,
     }),
   }),
-  component: function PaymentsRoute() {
+  component: loads(PaymentsSettings, function PaymentsRoute() {
     return <PaymentsSettings search={paymentsRoute.useSearch()} />;
-  },
+  }),
 });
 const auditRoute = createRoute({
   getParentRoute: () => settingsRoute,
@@ -966,9 +974,7 @@ const applicationsRoute = createRoute({
     throw redirect({ to: '/apps', search: { app: 'shorthop' } });
   },
 });
-const CopilotSettings = lazy(() =>
-  import('./pages/CopilotSettings').then((m) => ({ default: m.CopilotSettings })),
-);
+const CopilotSettings = lazyPage(() => import('./pages/CopilotSettings'), 'CopilotSettings');
 const copilotSettingsRoute = createRoute({
   getParentRoute: () => settingsRoute,
   path: '/copilot',
@@ -980,11 +986,10 @@ const copilotSettingsRoute = createRoute({
 });
 
 // Settings → Developers → Webhooks (Phase 7), loaded on first use.
-const WebhooksSettings = lazy(() =>
-  import('./pages/Webhooks').then((m) => ({ default: m.WebhooksSettings })),
-);
-const WebhookEndpointPage = lazy(() =>
-  import('./pages/WebhookEndpoint').then((m) => ({ default: m.WebhookEndpointPage })),
+const WebhooksSettings = lazyPage(() => import('./pages/Webhooks'), 'WebhooksSettings');
+const WebhookEndpointPage = lazyPage(
+  () => import('./pages/WebhookEndpoint'),
+  'WebhookEndpointPage',
 );
 const webhooksRoute = createRoute({
   getParentRoute: () => developersRoute,
@@ -1011,7 +1016,7 @@ const webhookEndpointRoute = createRoute({
 // Storybook-lite for @swarm/ui: development builds only, so production never ships the page.
 function kitRoutes() {
   if (!import.meta.env.DEV) return [];
-  const KitPage = lazy(() => import('./pages/Kit').then((m) => ({ default: m.KitPage })));
+  const KitPage = lazyPage(() => import('./pages/Kit'), 'KitPage');
   return [
     createRoute({
       getParentRoute: () => rootRoute,
@@ -1026,12 +1031,8 @@ function kitRoutes() {
 }
 
 // Phase 8: the App Directory (Apps) and Settings → Developers → Directory listings.
-const AppDirectoryPage = lazy(() =>
-  import('./pages/AppDirectory').then((m) => ({ default: m.AppDirectoryPage })),
-);
-const AppListingsSettings = lazy(() =>
-  import('./pages/AppListings').then((m) => ({ default: m.AppListingsSettings })),
-);
+const AppDirectoryPage = lazyPage(() => import('./pages/AppDirectory'), 'AppDirectoryPage');
+const AppListingsSettings = lazyPage(() => import('./pages/AppListings'), 'AppListingsSettings');
 const appsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/apps',
@@ -1056,9 +1057,7 @@ const appListingsRoute = createRoute({
   ),
 });
 // Settings → Developers → Open Operator (Phase 8), loaded on first use.
-const OpenOperatorSettings = lazy(() =>
-  import('./pages/OpenOperator').then((m) => ({ default: m.OpenOperatorSettings })),
-);
+const OpenOperatorSettings = lazyPage(() => import('./pages/OpenOperator'), 'OpenOperatorSettings');
 const openOperatorRoute = createRoute({
   getParentRoute: () => developersRoute,
   path: '/open-operator',
@@ -1155,6 +1154,8 @@ export function createAppRouter(queryClient: QueryClient) {
     scrollRestoration: true,
     // A page that throws shows this in its place, inside the shell, instead of a blank screen.
     defaultErrorComponent: RouteError,
+    // The page before stays up while the next one's code loads. This takes over after a second.
+    defaultPendingComponent: () => <LoadingRows label="Loading the page" rows={5} />,
   });
 }
 

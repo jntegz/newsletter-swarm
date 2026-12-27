@@ -846,7 +846,14 @@ describe('background checks', () => {
   it('checks an added address and tags it per the rules for additions by hand', async () => {
     const seed = await allowedChannel();
     const memberId = await addMember(seed.channelId, 'bad-added@example.org');
-    const { env: e } = checksEnv();
+    const circleId = newId('circle');
+    await env.DB.prepare(
+      `INSERT INTO circles (id, workspace_id, channel_id, name, rule_json, generation, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, 'Red', '{"field":"tag","cmp":"eq","value":"email-red"}', 1, 'ready', 0, 0)`,
+    )
+      .bind(circleId, seed.workspaceId, seed.channelId)
+      .run();
+    const { env: e, queue } = checksEnv();
     await checkAddedAddresses(e, {
       workspaceId: seed.workspaceId,
       channelId: seed.channelId,
@@ -862,6 +869,8 @@ describe('background checks', () => {
         memberId,
       ),
     ).toBe(1);
+    // The tag can put them in a segment.
+    expect(queue.items).toContainEqual({ type: 'circle_refresh', circleId, generation: 1 });
   });
 
   it('does nothing for a workspace the owner hasn’t allowed', async () => {

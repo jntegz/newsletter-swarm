@@ -63,7 +63,7 @@ test('a writer keeps a block to the email, and checks the dark preview', async (
   request,
 }) => {
   test.setTimeout(120_000);
-  // The flag goes on before any page reads it: the api keeps a Channel's flags for a minute.
+  // The flag goes on before any page reads it.
   await publication(page, request, 'showon', ['block_visibility']);
   await page.goto('/');
   await openSection(page, 'Posts');

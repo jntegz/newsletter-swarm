@@ -51,6 +51,8 @@ test('someone who is not a subscriber asks for their data from the website foote
   const ask = async () => {
     await visitor.getByLabel('Email address').fill(stranger);
     await visitor.getByLabel('A copy of my data').check();
+    // The person check fills this in once it has passed.
+    await expect(visitor.locator('input[name="cf-turnstile-response"]')).toHaveValue(/.+/);
     await visitor.getByRole('button', { name: 'Email me a link to confirm' }).click();
     await expect(visitor.getByRole('heading', { name: 'Check your inbox' })).toBeVisible();
     await expect(

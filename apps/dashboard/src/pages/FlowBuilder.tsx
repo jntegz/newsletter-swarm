@@ -58,6 +58,7 @@ import { summarize } from '../flows/summary';
 import { FlowRunsView } from '../flows/FlowRuns';
 import { FlowStatsView } from '../flows/FlowStats';
 import { useSession } from '../session';
+import { useUnsavedGuard } from '../shell/unsaved';
 import { PageHeader } from './Channels';
 import { ShareRecipeButton } from './CommunityRecipes';
 
@@ -327,6 +328,10 @@ function useAutosave(flow: Flow, graph: WorkingGraph, enabled: boolean) {
 
   // Save what is left when the builder unmounts (leaving for the email editor, say).
   useEffect(() => () => void flush(), [flush]);
+
+  // Closing the builder saves what it can. A graph without its trigger, or one the server just
+  // refused, may not make it, so leaving for another page asks then too.
+  useUnsavedGuard(enabled && json !== lastSaved, { savedOnLeave: !blocked && !error });
 
   const state: SaveState = blocked
     ? 'blocked'
@@ -979,7 +984,11 @@ function DeleteDialog({ flow, onClose }: { flow: Flow; onClose: () => void }) {
             onClick={() =>
               del.mutate(undefined, {
                 onSuccess: () =>
-                  void navigate({ to: '/flows', search: { channel: flow.channelId } }),
+                  void navigate({
+                    to: '/flows',
+                    search: { channel: flow.channelId },
+                    ignoreBlocker: true,
+                  }),
               })
             }
           >

@@ -22,6 +22,11 @@ export interface ApiKeyRow {
   plan: Plan;
 }
 
+/** SQL: the admin who stands behind the API key aliased `k` still has the admin role there. */
+export const KEY_BACKED_SQL = `(k.created_by IS NULL OR EXISTS (
+  SELECT 1 FROM seats ks WHERE ks.workspace_id = k.workspace_id
+     AND ks.operator_id = k.created_by AND ks.role IN ('owner', 'admin')))`;
+
 /**
  * The key with this secret hash, while the admin who stands behind it still has the admin role in
  * its workspace. Revocation and expiry are left to the caller to check (it reports them).
@@ -32,11 +37,7 @@ export function apiKeyRow(db: D1Database, secretHash: string): Promise<ApiKeyRow
     `SELECT k.id, k.workspace_id, k.channel_ids_json, k.scopes_json, k.ip_allowlist_json, k.rate_cap,
             k.surface, k.expires_at, k.last_used_at, k.revoked_at, w.plan
        FROM api_keys k JOIN workspaces w ON w.id = k.workspace_id
-      WHERE k.secret_hash = ?1
-        -- Only while the admin who stands behind it still has the admin role here.
-        AND (k.created_by IS NULL OR EXISTS (
-          SELECT 1 FROM seats ks WHERE ks.workspace_id = k.workspace_id
-             AND ks.operator_id = k.created_by AND ks.role IN ('owner', 'admin')))`,
+      WHERE k.secret_hash = ?1 AND ${KEY_BACKED_SQL}`,
     secretHash,
   );
 }

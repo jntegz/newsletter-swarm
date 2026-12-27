@@ -12,6 +12,7 @@ import {
 import { DASHBOARD_PORT } from '../workers';
 import {
   API,
+  addAuthenticatorApp,
   chooseEveryone,
   createPublication,
   expectPostSaved,
@@ -123,6 +124,8 @@ export async function paidPublication(
   await createPublication(page, name, slug);
   const channelId = /\/channels\/(ch_[0-9a-f]{32})/.exec(page.url())![1]!;
   const back = page.url();
+  // Where the money goes needs a fresh second-factor check.
+  await addAuthenticatorApp(page);
   // The dev Connect URL returns through the callback at once.
   await page.goto(`/settings/payments?channel=${channelId}`);
   await page.getByRole('button', { name: 'Connect Stripe' }).click();

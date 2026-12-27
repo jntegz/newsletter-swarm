@@ -7,7 +7,10 @@
 // 3. A valid gift article link (?gift=, flag gift_articles): in full, never cached, not indexed,
 //    and the meter is not touched. Valid means unexpired, not stopped, under GIFT_ARTICLE_MAX_READS
 //    opens, and minted by a Member who can still read the Dispatch themselves: a cancellation or
-//    refund ends the links they shared.
+//    refund ends the links they shared. Only a person's own open counts and shows the Dispatch: a
+//    chat app fetching a preview card, a bot, a HEAD or a prefetch gets the Gate (whose title,
+//    description and image are the same), so a shared link isn't used up before anyone reads it and
+//    a made-up User-Agent isn't a way to the text without a count.
 // 4. A metered Gate (gate_settings.meter_limit > 0 and gates.metered): the reader's meter decides
 //    (money/meter.ts). Known bots and prefetches never use a meter. Once the meter is spent:
 //    - hard mode: the Gate, with no way through;
@@ -56,6 +59,20 @@ interface DispatchAccess {
   after?: string;
   /** Pages shown through a gift link or a soft Gate stay out of search indexes. */
   noindex: boolean;
+  /** The Gate has a coupon, which runs out or starts to show without anyone changing the page. */
+  timed?: boolean;
+}
+
+/** A request no person made to read: a bot, a link preview, a HEAD, a prefetch or a prerender. */
+function automatedRequest(c: SiteContext): boolean {
+  const purpose = c.req.header('sec-purpose') ?? c.req.header('purpose') ?? '';
+  const userAgent = c.req.header('user-agent');
+  return (
+    c.req.method !== 'GET' ||
+    !userAgent ||
+    isBotRequest(userAgent, c.req.raw.cf as Parameters<typeof isBotRequest>[1]) ||
+    /prefetch|prerender/i.test(purpose)
+  );
 }
 
 const giftForm = (dispatchId: string) =>
@@ -88,8 +105,9 @@ export async function dispatchAccess(
     };
   }
 
-  const giftToken = c.req.query('gift');
-  if (flags.gift_articles && giftToken) {
+  const automated = automatedRequest(c);
+  const giftToken = flags.gift_articles ? c.req.query('gift') : undefined;
+  if (giftToken && !automated) {
     const hash = await giftTokenHash(giftToken);
     const link = hash
       ? await env.DB.prepare(
@@ -124,10 +142,9 @@ export async function dispatchAccess(
     }
   }
 
-  const coupon =
-    dispatch.visibility === 'paid' && flags.paywall_coupon && settings.couponId
-      ? await couponBy(env, channel.id, { id: settings.couponId }, now)
-      : null;
+  const couponId =
+    dispatch.visibility === 'paid' && flags.paywall_coupon ? settings.couponId : null;
+  const coupon = couponId ? await couponBy(env, channel.id, { id: couponId }, now) : null;
   const path = dispatchPath(dispatch.slug);
   const panel = (extra: { meterSpent?: boolean; continueHref?: string | null } = {}) =>
     gatePanel({
@@ -143,12 +160,6 @@ export async function dispatchAccess(
     });
 
   if (settings.meterLimit > 0 && gate.metered) {
-    const purpose = c.req.header('sec-purpose') ?? c.req.header('purpose') ?? '';
-    const userAgent = c.req.header('user-agent');
-    const automated =
-      !userAgent ||
-      isBotRequest(userAgent, c.req.raw.cf as Parameters<typeof isBotRequest>[1]) ||
-      /prefetch|prerender/i.test(purpose);
     const result = automated
       ? ({ outcome: 'spent' } as const)
       : await useMeter(c, {
@@ -189,8 +200,10 @@ export async function dispatchAccess(
 
   return {
     entitled: false,
-    cache: reader.class === 'anonymous' ? 'public' : 'reader',
+    // The Gate a link preview got must not be kept for the person who opens the gift link next.
+    cache: giftToken ? 'private' : reader.class === 'anonymous' ? 'public' : 'reader',
     gate: panel(),
-    noindex: false,
+    noindex: !!giftToken,
+    timed: couponId !== null,
   };
 }

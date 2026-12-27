@@ -139,11 +139,11 @@ hub.get(HUB_PATH, async (c) => {
       ? dispatchLinks(env, channel.id, settings.latest_dispatches)
       : Promise.resolve([]),
     settings.show_form === 1 && settings.capture_form_id
-      ? siteForm(env, channel, settings.capture_form_id)
+      ? siteForm(c, settings.capture_form_id)
       : Promise.resolve(null),
   ]);
   // The chosen form when it still qualifies, else the Channel's site form.
-  const form = settings.show_form === 1 ? (chosenForm ?? (await siteForm(env, channel))) : null;
+  const form = settings.show_form === 1 ? (chosenForm ?? (await siteForm(c))) : null;
 
   const logoMedia = logoId ? media.get(logoId) : undefined;
   const logo: SeoImage | null = logoMedia

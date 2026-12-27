@@ -1,11 +1,11 @@
 // The five-minute cron's Circle refresh queue: Circles whose refresh keeps failing must not keep
 // every other Circle on the instance from being refreshed.
 import { env } from 'cloudflare:test';
-import { newId } from '@swarm/domain';
+import { newId, type CircleRule } from '@swarm/domain';
 import type { JobMessage } from '@swarm/engine';
 import { describe, expect, it } from 'vitest';
 import { refreshCircle, refreshDueCircles } from '../src/handlers/circles';
-import { jobsEnv, seedChannel } from './helpers';
+import { addMember, jobsEnv, seedChannel } from './helpers';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -14,6 +14,8 @@ async function addCircles(
   ws: { workspaceId: string; channelId: string },
   count: number,
   evaluatedAt: number,
+  // Moves with time, so it is due every hour.
+  rule: CircleRule = { field: 'opened_days', cmp: 'within_days', value: 30 },
 ): Promise<string[]> {
   const ids = Array.from({ length: count }, () => newId('circle'));
   await env.DB.batch(
@@ -21,8 +23,8 @@ async function addCircles(
       env.DB.prepare(
         `INSERT INTO circles (id, workspace_id, channel_id, name, rule_json, generation, status,
            evaluated_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'Test', '{"field":"email","cmp":"is_set"}', 1, 'ready', ?4, ?4, ?4)`,
-      ).bind(id, ws.workspaceId, ws.channelId, evaluatedAt),
+         VALUES (?1, ?2, ?3, 'Test', ?5, 1, 'ready', ?4, ?4, ?4)`,
+      ).bind(id, ws.workspaceId, ws.channelId, evaluatedAt, JSON.stringify(rule)),
     ),
   );
   return ids;
@@ -109,5 +111,70 @@ describe('Circle refresh cron', () => {
     expect(await failures()).toBe(2);
     await refreshCircle(jobs, id!, 1, start + 47 * MINUTE);
     expect(await failures()).toBe(0);
+  });
+
+  /** Which of `ids` the cron queues at `at`. */
+  async function queuedAt(ids: string[], at: number): Promise<string[]> {
+    const { env: jobs, queue } = jobsEnv();
+    for (let found = 1; found > 0;) found = await refreshDueCircles(jobs, at);
+    const queued = new Set(queue.items.map((item) => (item as { circleId?: string }).circleId));
+    return ids.filter((id) => queued.has(id));
+  }
+
+  it('evaluates a rule that nothing has moved once a day, and any other every hour', async () => {
+    const at = Date.now() + 90 * 24 * HOUR;
+    const ws = await seedChannel();
+    const add = async (rules: unknown[]) =>
+      Promise.all(rules.map(async (rule) => (await addCircles(ws, 1, at, rule as CircleRule))[0]!));
+    const steady = await add([
+      { field: 'status', cmp: 'eq', value: 'active' },
+      { field: 'tag', cmp: 'eq', value: 'within_days' },
+      { field: 'created_at', cmp: 'after', value: '2026-01-01' },
+      {
+        op: 'and',
+        children: [
+          { field: 'source.utm_source', cmp: 'eq', value: 'news' },
+          { op: 'not', children: [{ field: 'first_name', cmp: 'is_set' }] },
+        ],
+      },
+    ]);
+    const moving = await add([
+      { field: 'created_at', cmp: 'within_days', value: 30 },
+      { field: 'confirmed_at', cmp: 'not_within_days', value: 30 },
+      { field: 'opened_days', cmp: 'within_days', value: 30 },
+      { field: 'engagement_score', cmp: 'gt', value: 50 },
+      { field: 'level', cmp: 'is_set' },
+      { field: 'circle', cmp: 'eq', value: steady[0] },
+      { field: 'referral_count', cmp: 'gt', value: 1 },
+      { field: 'email_check', cmp: 'eq', value: 'red' },
+      { field: 'field:plan', cmp: 'eq', value: 'Pro' },
+      // A field this release doesn't know, under a group that is otherwise steady.
+      {
+        op: 'or',
+        children: [
+          { field: 'status', cmp: 'eq', value: 'active' },
+          { op: 'not', children: [{ field: 'something_new', cmp: 'is_set' }] },
+        ],
+      },
+    ]);
+    const all = [...steady, ...moving];
+    expect(await queuedAt(all, at + 59 * MINUTE)).toEqual([]);
+    expect(await queuedAt(all, at + 61 * MINUTE)).toEqual(moving);
+    expect(await queuedAt(steady, at + 23 * HOUR)).toEqual([]);
+    expect(await queuedAt(steady, at + 24 * HOUR + 1)).toEqual(steady);
+  });
+
+  it('evaluates a steady rule within the hour when a change queued no refresh', async () => {
+    const at = Date.now() + 200 * 24 * HOUR;
+    const [ws, quiet] = [await seedChannel(), await seedChannel()];
+    const rule: CircleRule = { field: 'status', cmp: 'eq', value: 'active' };
+    const memberId = await addMember(ws.channelId, 'missed@example.org', { status: 'paused' });
+    const ids = [...(await addCircles(ws, 1, at, rule)), ...(await addCircles(quiet, 1, at, rule))];
+    // A pause that ended, a claimed gift, a checkout: they write the Member and queue nothing.
+    await env.DB.prepare("UPDATE members SET status = 'active', updated_at = ?2 WHERE id = ?1")
+      .bind(memberId, at + 20 * MINUTE)
+      .run();
+    expect(await queuedAt(ids, at + 30 * MINUTE)).toEqual([]);
+    expect(await queuedAt(ids, at + 61 * MINUTE)).toEqual([ids[0]]);
   });
 });

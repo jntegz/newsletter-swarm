@@ -8,12 +8,12 @@
  * this is the floor, and what tests/v1-matrix.test.ts generates its negative cases from. The test
  * fails for an operation that is missing here, so a new route can't ship without a declaration.
  */
-import { channelAccess, first, roleAtLeast, workspaceRole } from '@swarm/db';
+import { first, roleAtLeast } from '@swarm/db';
 import type { SeatRole } from '@swarm/domain';
 import { ApiError } from '@swarm/runtime';
 import type { MiddlewareHandler } from 'hono';
 import { matchedRoutes } from 'hono/route';
-import { checkSessionReach } from './access';
+import { accessTo, checkSessionReach, roleIn, tenantRows, type Tenant } from './access';
 import { env, type AppEnv } from './context';
 
 export type RoutePolicy = 'public' | 'signed-in' | SeatRole;
@@ -67,17 +67,19 @@ async function tenantOf(
   db: D1Database,
   anchor: string,
   id: string,
-): Promise<{ channelId: string | null; workspaceId: string | null } | null> {
+): Promise<{ channelId: string | null; workspaceId: string | null; row?: Tenant } | null> {
   if (anchor === 'workspaceId') return { channelId: null, workspaceId: id };
   if (anchor === 'channelId') return { channelId: id, workspaceId: null };
   const rule = ANCHORS[anchor]!;
-  return first<{ channelId: string | null; workspaceId: string | null }>(
+  const row = await first<Tenant>(
     db,
     `SELECT ${rule.channel === false ? 'NULL' : 'channel_id'} AS channelId,
-            ${rule.workspace ? 'workspace_id' : 'NULL'} AS workspaceId
+            ${rule.workspace ? 'workspace_id' : 'NULL'} AS workspaceId,
+            ${rule.table === 'dispatches' ? 'created_by' : 'NULL'} AS createdBy
        FROM ${rule.table} WHERE id = ?1`,
     id,
   );
+  return row && { channelId: row.channelId, workspaceId: row.workspaceId, row };
 }
 
 export const routePolicy: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -95,24 +97,27 @@ export const routePolicy: MiddlewareHandler<AppEnv> = async (c, next) => {
   const params = paramsOf(route.path, c.req.path);
   const anchor = Object.keys(params)[0];
   if (!anchor || !ANCHORS[anchor]) return next();
-  const db = env(c).DB;
-  const tenant = await tenantOf(db, anchor, params[anchor]!);
+  const tenant = await tenantOf(env(c).DB, anchor, params[anchor]!);
   // A row that doesn't exist is the route's own 404.
   if (!tenant) return next();
+  // requireOwned (lib/send.ts) asks for the same row.
+  if (tenant.row) {
+    tenantRows(auth).set(`${ANCHORS[anchor]!.table}:${params[anchor]!}`, tenant.row);
+  }
   let role: SeatRole | null | undefined;
   let workspaceId = tenant.workspaceId;
   if (tenant.channelId) {
-    const access = await channelAccess(db, auth.operatorId, tenant.channelId);
+    const access = await accessTo(c, auth, tenant.channelId);
     role = access?.role;
     workspaceId = access?.workspaceId ?? null;
   } else if (tenant.workspaceId) {
-    role = await workspaceRole(db, auth.operatorId, tenant.workspaceId);
+    role = await roleIn(c, auth, tenant.workspaceId);
   }
   if (!role || !workspaceId)
     throw new ApiError('not_found', `${ANCHORS[anchor]!.label} not found.`);
   // The same reach rules as requireWorkspace and requireChannel, so no route can skip them.
   if (auth.ssoWorkspaceId !== null || auth.ssoBlockedWorkspaceId === workspaceId) {
-    const seat = tenant.channelId ? await workspaceRole(db, auth.operatorId, workspaceId) : role;
+    const seat = tenant.channelId ? await roleIn(c, auth, workspaceId) : role;
     await checkSessionReach(c, auth, workspaceId, seat ?? role);
   }
   if (!roleAtLeast(role, policy)) {

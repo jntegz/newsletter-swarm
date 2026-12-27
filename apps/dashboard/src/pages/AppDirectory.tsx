@@ -26,7 +26,7 @@ import {
   TextField,
 } from '@swarm/ui/components';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { lazy, Suspense, useState } from 'react';
+import { Suspense, useState } from 'react';
 import { shorthopConnectionQuery } from '../api/applications';
 import { emailCheckStatusQuery } from '../api/emailChecks';
 import { useDebounced } from '../api/circles';
@@ -40,15 +40,12 @@ import {
 import { oauthGrantsQuery, useRevokeOAuthGrant } from '../api/oauth';
 import { useWorkspaceFlag } from '../channel';
 import { useSession } from '../session';
+import { lazyPage } from '../shell/lazyPage';
 import { PageHeader } from './Channels';
 import { documentText } from './app-directory-helpers';
 
-const ShorthopPanel = lazy(() =>
-  import('./Applications').then((m) => ({ default: m.ShorthopPanel })),
-);
-const DebouncePanel = lazy(() =>
-  import('./EmailChecks').then((m) => ({ default: m.DebouncePanel })),
-);
+const ShorthopPanel = lazyPage(() => import('./Applications'), 'ShorthopPanel');
+const DebouncePanel = lazyPage(() => import('./EmailChecks'), 'DebouncePanel');
 
 type OpenApp = 'shorthop' | 'debounce';
 

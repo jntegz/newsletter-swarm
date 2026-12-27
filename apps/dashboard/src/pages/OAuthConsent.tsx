@@ -7,46 +7,13 @@
 // otherwise just names the workspace that registered it; a loopback redirect gets a warning.
 // Contract: docs/oauth.md.
 import { PRODUCT_NAME, type AuthorizeParams } from '@swarm/domain';
-import {
-  Button,
-  Checkbox,
-  ErrorNotice,
-  LoadingRows,
-  Pill,
-  SelectField,
-} from '@swarm/ui/components';
+import { Button, Checkbox, LoadingRows, Pill, SelectField } from '@swarm/ui/components';
 import { useQuery } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
 import { consentQuery, useConsent } from '../api/oauth';
 import * as Icon from '../icons';
-
-const STORAGE_KEY = 'swarm:oauth-consent';
-
-/** Keeps the request across sign-in, whose return path is too short for every request. */
-export function stashConsentParams(params: AuthorizeParams): void {
-  try {
-    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(params));
-  } catch {
-    // Storage can be blocked; the app then has to start again after sign-in.
-  }
-}
-
-function clearConsentParams(): void {
-  try {
-    window.sessionStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // Nothing was stored.
-  }
-}
-
-export function stashedConsentParams(): AuthorizeParams | null {
-  try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as AuthorizeParams) : null;
-  } catch {
-    return null;
-  }
-}
+import { clearConsentParams } from './consent-params';
+import { ActionError, useStepUp } from './StepUp';
 
 function ConsentCard({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -70,6 +37,8 @@ function ConsentCard({ title, children }: { title: string; children: ReactNode }
 export function OAuthConsentPage({ params }: { params: AuthorizeParams }) {
   const info = useQuery(consentQuery(params));
   const decide = useConsent();
+  // Allowing gives the app standing access, so it needs a fresh second-factor check.
+  const { guard, dialog: stepUp } = useStepUp();
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [limit, setLimit] = useState(false);
   const [channels, setChannels] = useState<Set<string>>(new Set());
@@ -96,18 +65,20 @@ export function OAuthConsentPage({ params }: { params: AuthorizeParams }) {
 
   const { app, scopes, workspaces, resource } = info.data;
   const chosen = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
-  const submit = (decision: 'allow' | 'deny') => {
-    clearConsentParams();
-    decide.mutate(
-      {
+  const submit = (decision: 'allow' | 'deny') =>
+    void guard(async () => {
+      const { redirectUrl } = await decide.mutateAsync({
         ...params,
         decision,
         ...(chosen ? { workspaceId: chosen.id } : {}),
         channelIds: limit && channels.size ? [...channels] : null,
-      },
-      { onSuccess: ({ redirectUrl }) => window.location.assign(redirectUrl) },
-    );
-  };
+      });
+      // Only now: until the decision is stored, a reload of this page still needs the request.
+      clearConsentParams();
+      window.location.assign(redirectUrl);
+    }).catch(() => {
+      // Shown from the mutation's error.
+    });
   const toggle = (id: string, on: boolean) =>
     setChannels((current) => {
       const next = new Set(current);
@@ -245,11 +216,9 @@ export function OAuthConsentPage({ params }: { params: AuthorizeParams }) {
         </div>
       )}
 
-      {decide.error && (
-        <div className="mt-4">
-          <ErrorNotice title="Not saved" message={decide.error.message} />
-        </div>
-      )}
+      <div className="mt-4 empty:hidden">
+        <ActionError title="Not saved" error={decide.error} />
+      </div>
       <div className="mt-6 flex flex-wrap justify-end gap-2">
         <Button
           variant="ghost"
@@ -268,6 +237,7 @@ export function OAuthConsentPage({ params }: { params: AuthorizeParams }) {
           </Button>
         )}
       </div>
+      {stepUp}
     </ConsentCard>
   );
 }

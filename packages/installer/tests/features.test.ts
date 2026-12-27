@@ -297,7 +297,7 @@ describe('pnpm swarm feature', () => {
     const text = output.join('');
     expect(text).toContain('on   split_tests');
     expect(text).toMatch(/off {2}copilot {2}\(uses a paid AI service\)/);
-    expect(text).toContain('up to a minute');
+    expect(text).toContain('up to 30 seconds');
   });
 
   it('says when a feature has no row yet', async () => {
@@ -350,7 +350,7 @@ describe('pnpm swarm feature', () => {
     const text = output.join('');
     expect(transport.db.features.get('copilot')).toBe(1);
     expect(text).toContain('copilot is on');
-    expect(text).toContain('up to a minute');
+    expect(text).toContain('up to 30 seconds');
     expect(text).toContain('paid AI service');
   });
 

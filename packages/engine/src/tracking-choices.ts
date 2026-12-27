@@ -65,29 +65,16 @@ export async function channelProfilesReaders(db: D1Database, channelId: string):
   return row ? channelSettings(row.settings_json).profileReaders : false;
 }
 
-/** Whether an open or a click on this delivery may be recorded against its person. */
-export async function mayRecord(
-  db: D1Database,
-  deliveryId: string,
-  kind: 'open' | 'click',
-): Promise<boolean> {
-  const row = await first<{
-    tracked: number;
-    member_id: string | null;
-    opted_out: number | null;
-    settings_json: string;
-  }>(
-    db,
-    `SELECT d.tracked, d.member_id, m.tracking_opt_out_at AS opted_out, c.settings_json
-       FROM deliveries d JOIN channels c ON c.id = d.channel_id
-       LEFT JOIN members m ON m.id = d.member_id
-      WHERE d.id = ?1`,
-    deliveryId,
-  );
-  if (!row || row.tracked === 0 || row.member_id === null || row.opted_out !== null) return false;
-  const settings = channelSettings(row.settings_json);
-  return kind === 'open' ? settings.trackOpens : settings.trackClicks;
-}
+/**
+ * SQL, true when an open or a click on the Delivery bound as `delivery` may be recorded against its
+ * person: it belongs to someone, they didn't ask not to be tracked (then or since), and their
+ * publication has that kind of tracking on (json_extract reads JSON false as 0).
+ */
+export const recordableSql = (kind: 'open' | 'click', delivery: string) =>
+  `EXISTS (SELECT 1 FROM deliveries rd JOIN channels rc ON rc.id = rd.channel_id
+             JOIN members rm ON rm.id = rd.member_id
+            WHERE rd.id = ${delivery} AND rd.tracked <> 0 AND rm.tracking_opt_out_at IS NULL
+              AND json_extract(rc.settings_json, '$.${kind === 'open' ? 'trackOpens' : 'trackClicks'}') IS NOT 0)`;
 
 /** Members of this list who asked not to be tracked. */
 export async function optedOutOfTracking(

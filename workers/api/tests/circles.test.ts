@@ -1,4 +1,4 @@
-import { env } from 'cloudflare:test';
+import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import type {
   Circle,
   CircleListItem,
@@ -11,7 +11,8 @@ import type {
 } from '@swarm/domain';
 import { newId } from '@swarm/domain';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { call, createChannel, json, seatAs, signIn, type Session } from './helpers';
+import app from '../src/index';
+import { ORIGIN, call, createChannel, json, seatAs, signIn, type Session } from './helpers';
 
 async function data<T>(res: Response, status = 200): Promise<T> {
   expect(res.status, await res.clone().text()).toBe(status);
@@ -263,13 +264,29 @@ describe('circles', () => {
     const requeued = await state();
     expect(requeued).toMatchObject({ status: 'pending', refresh_failures: 0 });
     expect(requeued!.updated_at).toBeGreaterThan(stuckSince);
-    // Pending only a moment: its refresh is queued, so another would only repeat it.
+    // Pending only a moment, after a change: that refresh waits minutes, this one doesn't.
     const recent = Date.now() - 60 * 1000;
     await env.DB.prepare('UPDATE circles SET updated_at = ?2, refresh_failures = 1 WHERE id = ?1')
       .bind(circle.id, recent)
       .run();
-    expect((await refresh()).status).toBe(202);
-    expect(await state()).toMatchObject({ updated_at: recent, refresh_failures: 1 });
+    const queued: unknown[][] = [];
+    const ctx = createExecutionContext();
+    const res = await app.fetch(
+      new Request(`http://localhost/api/v1/circles/${circle.id}/refresh`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, cookie: owner.cookie },
+      }),
+      { ...env, JOBS_QUEUE: { send: async (...args: unknown[]) => void queued.push(args) } },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(202);
+    expect(queued).toEqual([
+      [{ type: 'circle_refresh', circleId: circle.id, generation: expect.any(Number) }],
+    ]);
+    const again = await state();
+    expect(again).toMatchObject({ status: 'pending', refresh_failures: 0 });
+    expect(again!.updated_at).toBeGreaterThan(recent);
     await call('DELETE', `/api/v1/circles/${circle.id}`, { cookie: owner.cookie });
   });
 

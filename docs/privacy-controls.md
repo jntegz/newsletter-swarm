@@ -67,7 +67,7 @@ Activity events (`member_events`, read by webhooks and export destinations) are 
 
 Opens and clicks are tied to the person through their delivery, so one setting covers both. Three years covers an operator who has to show, for a dispute, that someone was sent a notice.
 
-Past the limit, the jobs worker (every five minutes, in bounded batches, so a backlog on an old install is spread over hours):
+Past the limit, the jobs worker (once an hour, and every five minutes while there is more to do, in bounded batches, so a backlog on an old install is spread over hours):
 
 | Record                                | What happens                                                                                                                                                                             |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

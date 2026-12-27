@@ -34,9 +34,9 @@ import {
 } from '@swarm/engine';
 import { first } from '@swarm/db';
 import { partnerClickPath, type SignupJourneyStep } from '@swarm/domain';
-import { D1FlagStore, FlagService, type FlagKey } from '@swarm/flags';
+import { cachedFlags, type FlagKey } from '@swarm/flags';
 import type { Hono } from 'hono';
-import { clientIp, env, later, type AppContext, type AppEnv } from '../context';
+import { callerKey, env, later, type AppContext, type AppEnv } from '../context';
 import { siteOriginConfig, type CaptureEnv } from '../env';
 import { frameAncestors } from '../frame';
 import { captureVault } from '../vault';
@@ -58,7 +58,7 @@ interface JourneyClaims {
 }
 
 const flagsFor = (e: CaptureEnv, form: Pick<PublishedForm, 'workspaceId' | 'channelId'>) => {
-  const service = new FlagService(new D1FlagStore(e.DB));
+  const service = cachedFlags(e);
   return (key: FlagKey) =>
     service.enabled(key, { workspaceId: form.workspaceId, channelId: form.channelId });
 };
@@ -353,7 +353,7 @@ export function journeyRoutes(app: Hono<AppEnv>): void {
     if (step === null) return brokenLink();
     const ctx = await readJourney(e, c.req.param('token'));
     if (ctx instanceof Response) return ctx;
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const current = ctx.steps[step];
     const prepared = current ? await prepareStep(e, ctx, current) : null;

@@ -2,7 +2,7 @@
 // connected account and every price a Stripe Price; prices are never edited: a change is a new
 // level_prices row and a new Stripe Price, now or scheduled.
 import { createRoute } from '@hono/zod-openapi';
-import { all, first } from '@swarm/db';
+import { all, batch, first } from '@swarm/db';
 import {
   CreateLevelPriceSchema,
   CreateMembershipLevelSchema,
@@ -16,7 +16,7 @@ import {
   newId,
   type PriceInterval,
 } from '@swarm/domain';
-import type { StripeApi } from '@swarm/engine';
+import { bumpCacheStatement, type StripeApi } from '@swarm/engine';
 import { ApiError } from '@swarm/runtime';
 import { requireChannel } from '../lib/access';
 import { env, createRouter, type AppContext } from '../lib/context';
@@ -320,6 +320,8 @@ levels.openapi(
           ),
       );
     }
+    // The plans page, Gates and sign-up steps show the paid plans, and are cached.
+    statements.push(bumpCacheStatement(db, channelId, now));
     await db.batch(statements);
     await audit(c, access, 'level.created', 'membership_level', levelId, {
       founding: input.founding,
@@ -422,29 +424,32 @@ levels.openapi(
       }
     }
     const json = (value: unknown) => (value === undefined ? null : JSON.stringify(value));
-    await db
-      .prepare(
-        `UPDATE membership_levels SET name = coalesce(?1, name),
-                description = CASE WHEN ?2 = 1 THEN ?3 ELSE description END,
-                benefits_json = coalesce(?4, benefits_json), founding = coalesce(?5, founding),
-                visibility = coalesce(?6, visibility), trial_days = coalesce(?7, trial_days),
-                position = coalesce(?8, position), status = coalesce(?9, status), updated_at = ?10
-          WHERE id = ?11`,
-      )
-      .bind(
-        input.name ?? null,
-        input.description !== undefined ? 1 : 0,
-        input.description ?? null,
-        json(input.benefits),
-        input.founding === undefined ? null : input.founding ? 1 : 0,
-        input.visibility ?? null,
-        input.trialDays ?? null,
-        input.position ?? null,
-        input.status ?? null,
-        Date.now(),
-        levelId,
-      )
-      .run();
+    const now = Date.now();
+    await batch(db, [
+      db
+        .prepare(
+          `UPDATE membership_levels SET name = coalesce(?1, name),
+                  description = CASE WHEN ?2 = 1 THEN ?3 ELSE description END,
+                  benefits_json = coalesce(?4, benefits_json), founding = coalesce(?5, founding),
+                  visibility = coalesce(?6, visibility), trial_days = coalesce(?7, trial_days),
+                  position = coalesce(?8, position), status = coalesce(?9, status), updated_at = ?10
+            WHERE id = ?11`,
+        )
+        .bind(
+          input.name ?? null,
+          input.description !== undefined ? 1 : 0,
+          input.description ?? null,
+          json(input.benefits),
+          input.founding === undefined ? null : input.founding ? 1 : 0,
+          input.visibility ?? null,
+          input.trialDays ?? null,
+          input.position ?? null,
+          input.status ?? null,
+          now,
+          levelId,
+        ),
+      bumpCacheStatement(db, channelId, now),
+    ]);
     const action =
       input.status && input.status !== row.status
         ? input.status === 'archived'
@@ -564,6 +569,7 @@ levels.openapi(
           now,
         ),
       db.prepare('UPDATE membership_levels SET updated_at = ?1 WHERE id = ?2').bind(now, levelId),
+      bumpCacheStatement(db, channelId, now),
     );
     await db.batch(statements);
     if (replaced) await deactivateStripePrice(c, channelId, replaced.stripe_price_id);
@@ -621,10 +627,13 @@ levels.openapi(
         );
       }
     }
-    await db
-      .prepare(`UPDATE level_prices SET status = 'retired', retired_at = ?1 WHERE id = ?2`)
-      .bind(Date.now(), priceId)
-      .run();
+    const now = Date.now();
+    await batch(db, [
+      db
+        .prepare(`UPDATE level_prices SET status = 'retired', retired_at = ?1 WHERE id = ?2`)
+        .bind(now, priceId),
+      bumpCacheStatement(db, channelId, now),
+    ]);
     await deactivateStripePrice(c, channelId, price.stripe_price_id);
     await audit(c, access, 'level.price_retired', 'membership_level', levelId, {
       priceId,

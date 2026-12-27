@@ -9,7 +9,7 @@
 //   /m, /m/<token>          the Member Center
 //   /v1/j/<token>/<step>    Signup Journey steps after a sign-up (GET page, POST next)
 //   /a/<token>              one-tap email poll answers (GET page, POST record)
-// Cron: Gentle Reminders.
+// Cron: Gentle Reminders, and confirmations whose first try failed.
 //
 // CORS: only the two scripts send Access-Control-Allow-Origin (*, without credentials, which SRI
 // needs). Every other endpoint is same-origin only: the frame posts to its own origin and the
@@ -59,7 +59,12 @@ const log = createLogger({ service: 'capture' });
 export async function remind(rawEnv: unknown, now?: number): Promise<number> {
   const env = parseCaptureEnv(rawEnv);
   const deps = audienceDeps(env);
-  return sendGentleReminders(now === undefined ? deps : { ...deps, now: () => now });
+  return sendGentleReminders(
+    now === undefined ? deps : { ...deps, now: () => now },
+    undefined,
+    (error, requestId) =>
+      log.error('confirmation or reminder not sent', { requestId, error: error.message }),
+  );
 }
 
 /**

@@ -10,10 +10,19 @@
 //   the class but never on the individual reader. Paid readers are further keyed by their
 //   Membership level (a Gate may admit some levels and not others), so a page rendered for one
 //   level is never served to another. Anything that depends on the individual reader (a metered
-//   read, a soft Gate dismissed, a gift link) is sent `private, no-store` and never stored. The route's Cache-Control is what the browser
-//   gets (on a hit too): `public, s-maxage=…` for anonymous-safe pages, `private, no-cache` for a
-//   gated Dispatch rendered for a member or paid reader. The edge keeps the entry for the route's
+//   read, a soft Gate dismissed, a gift link) is sent `private, no-store` and never stored.
+// - The route's Cache-Control is what the browser and any cache in front of this worker get (on a
+//   hit too): `public, s-maxage=…` for anonymous-safe pages, `private, no-cache` for a gated
+//   Dispatch rendered for a member or paid reader. The edge keeps the entry for the route's
 //   s-maxage (5 minutes when it gives none), whatever the browser directive says.
+// - A page that changes only together with cache_version (a post, a custom page) may stay at the
+//   edge longer: the route says how long in `x-swarm-edge-ttl`. Only this cache can keep it that
+//   long, since only its key carries the version; a cache in front can't see a bump, so what the
+//   others are told stays short. Anything that changes by itself must not send it: a poll closes, a
+//   coupon runs out, counts move.
+// - One thing changes such pages without a bump: a feature switched on or off for the whole
+//   install (feature_flags). The entry remembers the features it was drawn with, and once it is
+//   5 minutes old a hit compares them with today's, at most once in 5 minutes for each entry.
 // - The key carries the Channel's site_settings.cache_version: bumping it (settings change,
 //   Dispatch publish or edit) makes every older entry unreachable, which is the purge. It carries
 //   the Channel's id too: versions start at 1 for every Channel, so a hostname moved to another
@@ -36,15 +45,36 @@ import type { ReaderClass } from '@swarm/domain';
 export type CacheClass = ReaderClass | 'crawler';
 
 export const CACHEABLE_HEADER = 'x-swarm-cacheable';
+/** Seconds the edge may keep a page that changes only together with cache_version. */
+export const EDGE_TTL_HEADER = 'x-swarm-edge-ttl';
 const NONCE_HEADER = 'x-swarm-nonce';
 const BROWSER_CONTROL_HEADER = 'x-swarm-browser-cache-control';
+/** On an entry kept longer: the features it was drawn with, when they were last compared, its end. */
+const FEATURES_HEADER = 'x-swarm-features';
+const CHECKED_HEADER = 'x-swarm-checked-at';
+const ENDS_HEADER = 'x-swarm-ends-at';
 /** Edge lifetime when the route gives no s-maxage. */
 const DEFAULT_EDGE_TTL_SECONDS = 300;
 const CACHEABLE_STATUSES = new Set([200, 301, 308]);
 /** Response headers that belong to one request and are never stored. */
-const PER_REQUEST = ['set-cookie', 'x-request-id', CACHEABLE_HEADER, 'x-swarm-cache'];
+const PER_REQUEST = [
+  'set-cookie',
+  'x-request-id',
+  CACHEABLE_HEADER,
+  EDGE_TTL_HEADER,
+  'x-swarm-cache',
+];
 /** Headers the stored entry carries for the edge only. */
-const EDGE_ONLY = [NONCE_HEADER, BROWSER_CONTROL_HEADER, 'age', 'cf-cache-status', 'expires'];
+const EDGE_ONLY = [
+  NONCE_HEADER,
+  BROWSER_CONTROL_HEADER,
+  FEATURES_HEADER,
+  CHECKED_HEADER,
+  ENDS_HEADER,
+  'age',
+  'cf-cache-status',
+  'expires',
+];
 
 interface CacheKeyInput {
   host: string;
@@ -180,14 +210,45 @@ export function edgeTtl(cacheControl: string | null): number {
   return Math.min(Math.max(seconds, 1), 24 * 60 * 60);
 }
 
-/** The copy that goes into the cache: no per-request headers, an edge lifetime, the nonce. */
-export function storedCopy(res: Response, nonce: string): Response {
+/**
+ * The copy that goes into the cache: no per-request headers, an edge lifetime, the nonce. With
+ * `long`, the seconds from EDGE_TTL_HEADER and the features the page was drawn with (sameFeatures).
+ */
+export function storedCopy(
+  res: Response,
+  nonce: string,
+  long?: { seconds: number; features: string; now: number },
+): Response {
   const copy = new Response(res.clone().body, res);
   for (const name of PER_REQUEST) copy.headers.delete(name);
   const browser = res.headers.get('cache-control');
   if (browser) copy.headers.set(BROWSER_CONTROL_HEADER, browser);
-  copy.headers.set('cache-control', `public, max-age=${edgeTtl(browser)}`);
+  copy.headers.set('cache-control', `public, max-age=${long?.seconds ?? edgeTtl(browser)}`);
+  if (long) {
+    copy.headers.set(FEATURES_HEADER, long.features);
+    copy.headers.set(CHECKED_HEADER, String(long.now));
+    copy.headers.set(ENDS_HEADER, String(long.now + long.seconds * 1000));
+  }
   if (isHtml(copy.headers)) copy.headers.set(NONCE_HEADER, nonce);
+  return copy;
+}
+
+/** Whether an entry kept longer is due for a comparison of its features with today's. */
+export function featuresDue(cached: Response, now: number): boolean {
+  const checked = cached.headers.get(CHECKED_HEADER);
+  return checked !== null && now - Number(checked) >= DEFAULT_EDGE_TTL_SECONDS * 1000;
+}
+
+/** Whether an entry was drawn with these features; if not, the page must be drawn again. */
+export const drawnWith = (cached: Response, features: string) =>
+  cached.headers.get(FEATURES_HEADER) === features;
+
+/** An entry whose features were compared just now, to store again: the same page to the same end. */
+export function checkedCopy(cached: Response, now: number): Response {
+  const copy = new Response(cached.body, cached);
+  const left = Math.ceil((Number(cached.headers.get(ENDS_HEADER)) - now) / 1000);
+  copy.headers.set('cache-control', `public, max-age=${Math.max(left, 1)}`);
+  copy.headers.set(CHECKED_HEADER, String(now));
   return copy;
 }
 

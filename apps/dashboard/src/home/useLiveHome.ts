@@ -7,11 +7,12 @@ import { deliverabilityQuery } from '../api/deliverability';
 import { memberCountsQuery } from '../api/members';
 import { paymentsQuery, revenueQuery } from '../api/money';
 import {
+  broadcastOnHomeQuery,
   broadcastQuery,
-  broadcastStatsQuery,
   channelOverviewQuery,
   dispatchesQuery,
   domainsQuery,
+  finishedStatsQuery,
   preflightQuery,
   rampsQuery,
   sendersQuery,
@@ -84,21 +85,18 @@ export function useLiveHome(channel: Channel): LiveHome {
     ...broadcastQuery(last?.latestBroadcastId ?? ''),
     enabled: !!last,
   });
-  const lastEight = sent.slice(0, 8).reverse();
-  const stats = useQueries({
-    queries: lastEight.map((d) => broadcastStatsQuery(d.latestBroadcastId ?? '', false)),
+  // Only the last send needs more than the overview counts: bounces, unsubscribes and complaints.
+  const lastStats = useQuery({
+    ...finishedStatsQuery(last?.latestBroadcastId ?? ''),
+    enabled: !!last,
   });
-  const lastStats = stats[stats.length - 1];
 
   // Sends going out now: Home says so while one waits for a sending limit.
   const going = list.filter(
     (d) => d.kind === 'broadcast' && d.status === 'sending' && d.latestBroadcastId,
   );
   const goingReports = useQueries({
-    queries: going.slice(0, 3).map((d) => ({
-      ...broadcastQuery(d.latestBroadcastId ?? ''),
-      refetchInterval: 60_000,
-    })),
+    queries: going.slice(0, 3).map((d) => broadcastOnHomeQuery(d.latestBroadcastId ?? '')),
   });
 
   const scheduled = list
@@ -266,7 +264,7 @@ export function useLiveHome(channel: Channel): LiveHome {
   ];
 
   // ---- Last send ---------------------------------------------------------------------------
-  const s = lastStats?.data;
+  const s = lastStats.data;
   const b = lastBroadcast.data;
   const lastSend =
     last && s
@@ -297,19 +295,13 @@ export function useLiveHome(channel: Channel): LiveHome {
       }
     : null;
 
-  const sends = lastEight.flatMap((d, i) => {
-    const data = stats[i]?.data;
-    if (!data) return [];
-    const when = d.sentAt ? shortDay.format(new Date(d.sentAt)) : '';
-    return [
-      {
-        label: when,
-        name: d.subject || 'Untitled post',
-        open: data.openRate * 100,
-        click: data.delivered ? (data.humanClicks / data.delivered) * 100 : 0,
-      },
-    ];
-  });
+  // The same sends and counts as the averages above the chart (rateTrends), oldest first.
+  const sends = [...(overview.data?.broadcasts ?? [])].reverse().map((b) => ({
+    label: shortDay.format(new Date(b.completedAt ?? b.createdAt)),
+    name: b.subject || 'Untitled post',
+    open: b.openRate * 100,
+    click: b.clickRate * 100,
+  }));
 
   // ---- Growth and money --------------------------------------------------------------------
   const c = counts.data;

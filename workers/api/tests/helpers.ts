@@ -168,7 +168,6 @@ export async function freshFactor<T extends Pick<Session, 'cookie' | 'me'>>(
   )
     .bind(now, hash)
     .run();
-  await env.CACHE.delete(`sess:v2:${hash}`);
   return session;
 }
 

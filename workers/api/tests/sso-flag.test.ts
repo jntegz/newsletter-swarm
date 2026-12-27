@@ -38,7 +38,6 @@ async function setSso(enabled: boolean) {
       .bind(newId('featureFlag'), Date.now())
       .run();
   }
-  await env.CACHE.delete('flags:v1:-:-');
 }
 
 /** A workspace on a plan with SSO, with an active connection and a verified domain, as SQL rows. */
@@ -166,7 +165,6 @@ describe('with the sso flag off', () => {
     )
       .bind(newId('featureFlag'), owner.workspaceId, Date.now())
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:-`);
     const res = await call('GET', `/api/v1/workspaces/${owner.workspaceId}/sso-connections`, {
       cookie: owner.cookie,
     });

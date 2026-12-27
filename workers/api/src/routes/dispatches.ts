@@ -171,6 +171,10 @@ interface RenderBody {
   cover: CoverImageRef | null;
 }
 
+/** The last render of a request: a save renders what it stores, and its answer needs the same. */
+const lastRender = new WeakMap<AppContext, { key: string; template: WorkspaceRender }>();
+type WorkspaceRender = Awaited<ReturnType<typeof renderForWorkspace>>;
+
 async function render(
   c: AppContext,
   channelId: string,
@@ -178,7 +182,10 @@ async function render(
   body: RenderBody,
   web?: WebOptions,
   paidVariant?: EmailVariant,
-) {
+): Promise<WorkspaceRender> {
+  const key = JSON.stringify([channelId, allowHtmlBlocks, body, web ?? null, paidVariant ?? null]);
+  const last = lastRender.get(c);
+  if (last?.key === key) return last.template;
   const e = env(c);
   const channel = (await first<ChannelInfo>(
     e.DB,
@@ -187,7 +194,7 @@ async function render(
   )) as ChannelInfo;
   const branding = JSON.parse(channel.branding_json) as { accentColor?: string | null };
   try {
-    return await renderForWorkspace({
+    const template = await renderForWorkspace({
       db: e.DB,
       workspaceId: channel.workspace_id,
       channelId,
@@ -199,6 +206,8 @@ async function render(
       ...(web ? { webVisibility: web.visibility, webUrl: web.url } : {}),
       ...(paidVariant ? { paidVariant } : {}),
     });
+    lastRender.set(c, { key, template });
+    return template;
   } catch (error) {
     if (error instanceof RenderError) {
       throw new ApiError('invalid_input', error.message, [
@@ -409,6 +418,12 @@ export async function createDispatchRow(
     auditMetadata?: Record<string, unknown>;
     /** Who started it, for the dispatches list; unset = a teammate in the dashboard. */
     createdVia?: 'agent' | 'copilot' | 'api';
+    /**
+     * A second email to the people a send reached who didn't open it: that send, its audience and
+     * its sender. The draft is narrowed from the moment it exists, and there is one per send: when
+     * another request made it first, this returns that one's id.
+     */
+    resend?: { broadcastId: string; audience: DispatchAudience; senderIdentityId: string | null };
   },
 ): Promise<string> {
   const content = input.content ?? EMPTY_DOCUMENT;
@@ -443,11 +458,15 @@ export async function createDispatchRow(
     cover_media_id: cover?.mediaId ?? null,
     cover_alt: cover?.alt ?? '',
   };
-  await run(
+  const { resend } = input;
+  const created = await first<{ id: string }>(
     e.DB,
     `INSERT INTO dispatches (id, channel_id, subject, preheader, content_json, html, text, created_by, updated_by,
-       created_at, updated_at, kind, flow_id, web_visibility, cover_media_id, cover_alt, created_via)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+       created_at, updated_at, kind, flow_id, web_visibility, cover_media_id, cover_alt, created_via,
+       sender_identity_id, audience_json)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+      WHERE ?18 IS NULL OR NOT EXISTS (${UNOPENED_DRAFT_SQL('?2', '?18')})
+     RETURNING id`,
     id,
     access.channelId,
     row.subject,
@@ -459,12 +478,20 @@ export async function createDispatchRow(
     now,
     kind,
     input.flowId ?? null,
-    // Flow emails never appear on the site.
-    kind === 'flow' ? 'hidden' : 'public',
+    // Flow emails never appear on the site, nor does a second copy of a post that is there already.
+    kind === 'flow' || resend ? 'hidden' : 'public',
     row.cover_media_id,
     row.cover_alt,
     input.createdVia ?? null,
+    resend?.senderIdentityId ?? null,
+    JSON.stringify(
+      resend
+        ? { ...resend.audience, unopenedOf: resend.broadcastId }
+        : { include: [], exclude: [] },
+    ),
+    resend?.broadcastId ?? null,
   );
+  if (!created) return (await unopenedDraft(e.DB, access.channelId, resend!.broadcastId)) ?? id;
   await addRevision(e.DB, row, access.auth.operatorId, { coalesce: false });
   await appendAudit(e.DB, {
     workspaceId: access.workspaceId,
@@ -485,6 +512,16 @@ export async function createDispatchRow(
   });
   return id;
 }
+
+const UNOPENED_DRAFT_SQL = (channel: string, broadcast: string) =>
+  `SELECT id FROM dispatches
+    WHERE channel_id = ${channel} AND json_extract(audience_json, '$.unopenedOf') = ${broadcast}
+      AND status <> 'canceled'`;
+
+/** The draft already made for the people a send reached who didn't open it, or null. */
+const unopenedDraft = async (db: D1Database, channelId: string, broadcastId: string) =>
+  (await first<{ id: string }>(db, UNOPENED_DRAFT_SQL('?1', '?2'), channelId, broadcastId))?.id ??
+  null;
 
 /**
  * A draft copy of a sent Broadcast's Dispatch, for the people it reached who neither opened nor
@@ -513,14 +550,8 @@ export async function createUnopenedDraft(
   if (broadcast.kind !== 'broadcast' || !['sent', 'partially_failed'].includes(broadcast.status)) {
     throw new ApiError('conflict', 'Only a finished send can be sent again.');
   }
-  const existing = await first<{ id: string }>(
-    e.DB,
-    `SELECT id FROM dispatches
-      WHERE channel_id = ?1 AND json_extract(audience_json, '$.unopenedOf') = ?2 AND status <> 'canceled'`,
-    access.channelId,
-    broadcastId,
-  );
-  if (existing) return existing.id;
+  const existing = await unopenedDraft(e.DB, access.channelId, broadcastId);
+  if (existing) return existing;
 
   const source = await loadDispatch(e.DB, broadcast.dispatch_id);
   // A Gate's teaser depends on the post staying 'paid', and that would also publish it again.
@@ -528,7 +559,12 @@ export async function createUnopenedDraft(
   if (splitsByEntitlement(source)) {
     throw new ApiError('conflict', 'A post with a paywall can’t be sent again yet.');
   }
-  const id = await createDispatchRow(c, access, {
+  return createDispatchRow(c, access, {
+    resend: {
+      broadcastId,
+      audience: audienceOf(source.audience_json),
+      senderIdentityId: source.sender_identity_id,
+    },
     subject: source.subject,
     preheader: source.preheader,
     content: JSON.parse(source.content_json) as unknown,
@@ -540,14 +576,6 @@ export async function createUnopenedDraft(
     auditMetadata: { unopenedOf: broadcastId },
     ...(createdVia ? { createdVia } : {}),
   });
-  await run(
-    e.DB,
-    `UPDATE dispatches SET audience_json = ?1, sender_identity_id = ?2, web_visibility = 'hidden' WHERE id = ?3`,
-    JSON.stringify({ ...audienceOf(source.audience_json), unopenedOf: broadcastId }),
-    source.sender_identity_id,
-    id,
-  );
-  return id;
 }
 
 /** The summary query of a Channel's Dispatches (the dashboard list and /v2 pages). */

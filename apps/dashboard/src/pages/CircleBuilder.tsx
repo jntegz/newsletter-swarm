@@ -42,6 +42,7 @@ import {
 } from '../circles/rules';
 import { CirclePill, MemberRows, evaluationNote } from '../circles/status';
 import { UnsavedBar } from '../shell/UnsavedBar';
+import { useUnsavedGuard } from '../shell/unsaved';
 import { PageHeader } from './Channels';
 import { BulkBar } from './MemberBulk';
 import { Bands, Section, WithChannel, numberFormat } from './common';
@@ -198,11 +199,14 @@ function CircleBuilder({
   const save = circle ? update : create;
 
   const ruleJson = JSON.stringify(rule);
+  const [firstRule] = useState(ruleJson);
+  // Names and descriptions are stored trimmed, so a space at the end is not a change.
   const dirty =
-    !circle ||
-    name !== circle.name ||
-    description !== (circle.description ?? '') ||
-    ruleJson !== JSON.stringify(savedRule);
+    name.trim() !== (circle?.name ?? '') ||
+    description.trim() !== (circle?.description ?? '') ||
+    ruleJson !== (circle ? JSON.stringify(savedRule) : firstRule);
+  // A new segment has no Unsaved changes bar: it is created from the button at the top.
+  useUnsavedGuard(!circle && !readOnly && dirty);
 
   // Client checks mirror the compiler, so the preview only runs on a rule it can evaluate.
   const clientErrors = useMemo(() => validateRule(rule, catalogue), [rule, catalogue]);
@@ -271,6 +275,7 @@ function CircleBuilder({
                 to: '/dispatches/$dispatchId',
                 params: { dispatchId: forPost },
                 replace: true,
+                ignoreBlocker: true,
               });
               return;
             }
@@ -278,6 +283,7 @@ function CircleBuilder({
               to: '/circles/$circleId',
               params: { circleId: created.id },
               replace: true,
+              ignoreBlocker: true,
             });
           },
         },
@@ -487,7 +493,13 @@ function CircleBuilder({
           circle={circle}
           open={deleting}
           onClose={() => setDeleting(false)}
-          onDeleted={() => void navigate({ to: '/circles', search: { channel: channel.id } })}
+          onDeleted={() =>
+            void navigate({
+              to: '/circles',
+              search: { channel: channel.id },
+              ignoreBlocker: true,
+            })
+          }
         />
       )}
     </>

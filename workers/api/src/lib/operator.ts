@@ -2,7 +2,7 @@
 // (routes/operator.ts): workspace settings and flags, the tool list derived from the /v2
 // document, the in-process dispatch, and re-resolving a credential by id when an approval runs.
 // Contract: docs/open-operator.md.
-import { channelAccess, first, lowerRole, workspaceRole } from '@swarm/db';
+import { channelAccess, first, KEY_BACKED_SQL, lowerRole, workspaceRole } from '@swarm/db';
 import {
   AGENT_SETTINGS_DEFAULTS,
   COPILOT_ROLE_SCOPES,
@@ -22,7 +22,7 @@ import {
   type DecideDeps,
   type OperatorDeps,
 } from '@swarm/engine';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import type { ApiPrincipal } from '../v2/context';
 import { v2OpenApiDocument } from '../v2/docs';
 import { internalV2Fetch } from '../v2/internal';
@@ -78,7 +78,7 @@ export async function operatorFlags(
   workspaceId: string,
 ): Promise<{ openOperatorMcp: boolean; copilotActions: boolean }> {
   const e = env(c);
-  const flags = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).all({ workspaceId });
+  const flags = await cachedFlags(e).all({ workspaceId });
   return { openOperatorMcp: flags.open_operator_mcp, copilotActions: flags.copilot_actions };
 }
 
@@ -130,7 +130,7 @@ export async function copilotActionsBlockedReason(
   channelId: string | null,
 ): Promise<string | null> {
   const e = env(c);
-  const flags = new FlagService(new D1FlagStore(e.DB, e.CACHE));
+  const flags = cachedFlags(e);
   const scope = channelId ? { workspaceId, channelId } : { workspaceId };
   if (!(await flags.enabled('copilot', scope))) return 'Copilot is not available.';
   if (!(await flags.enabled('copilot_actions', scope))) {
@@ -192,10 +192,10 @@ export async function copilotPrincipal(
 }
 
 /**
- * A credential as it is now, by id, for running an approved call: the key unrevoked and
- * unexpired, or the grant and its app unrevoked, the consenting operator still admin or owner,
- * and at least one live token. Null otherwise. The key's IP allowlist is not checked here: the
- * call it guarded was made earlier, and the approval comes from the dashboard.
+ * A credential as it is now, by id, for running an approved call: the key unrevoked, unexpired and
+ * its creator still admin or owner, or the grant and its app unrevoked, the consenting operator
+ * still admin or owner, and at least one live token. Null otherwise. The key's IP allowlist is not
+ * checked here: the call it guarded was made earlier, and the approval comes from the dashboard.
  */
 async function principalForCredential(
   db: D1Database,
@@ -215,7 +215,8 @@ async function principalForCredential(
       db,
       `SELECT k.workspace_id, k.channel_ids_json, k.scopes_json, k.rate_cap, w.plan
          FROM api_keys k JOIN workspaces w ON w.id = k.workspace_id
-        WHERE k.id = ?1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)`,
+        WHERE k.id = ?1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)
+          AND ${KEY_BACKED_SQL}`,
       id,
       now,
     );

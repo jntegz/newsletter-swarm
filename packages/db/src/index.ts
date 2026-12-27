@@ -99,6 +99,39 @@ export function retryWhileBusy<T>(work: () => Promise<T>, attempts = 5, waitMs =
   return retryOn(BUSY_D1, work, attempts, waitMs);
 }
 
+/**
+ * Appends to a hash chain (audit.ts, instance-audit.ts, the agent log). `append` reads the last
+ * event and writes the one after it; when another writer took that place first, it runs again. The
+ * random wait spreads writers that arrive together: retrying at once, they only meet again.
+ */
+export async function appendToChain<T>(
+  chain: string,
+  append: () => Promise<T>,
+  attempts = 12,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await append();
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      if (attempt >= attempts) {
+        throw new Error(`could not append to the ${chain} after ${attempts} attempts`);
+      }
+      const longest = Math.min(400, 10 * 2 ** attempt);
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * longest));
+    }
+  }
+}
+
+/**
+ * Whether a batch was stopped by `column` ("table.column") set to NULL on purpose. A batch is one
+ * transaction, but a condition that fails in one statement doesn't stop the others. Setting a NOT
+ * NULL column to NULL when the condition fails does: nothing of the batch is written.
+ */
+export function isStoppedBatch(error: unknown, column: string): boolean {
+  return error instanceof Error && error.message.includes(`NOT NULL constraint failed: ${column}`);
+}
+
 export function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
 }

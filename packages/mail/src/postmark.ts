@@ -6,11 +6,12 @@
  *   a broadcast stream, and everything else to the default transactional stream.
  * - Two tokens: a server token sends, and an account token manages domains.
  * - Swarm's tags travel as Metadata and come back on webhooks.
- * - Postmark documents no idempotency key. As with SES, a retry after a server error can in rare
- *   cases mail twice; the send pipeline only retries 429s and 5xxs.
+ * - A post goes out in POST /email/batch requests, which answer for each message on its own.
+ * - Postmark documents no idempotency key. As with SES, a retry after a server error or a missing
+ *   answer can in rare cases mail twice; the send pipeline only retries 429s, 5xxs and those.
  * - Open and link tracking are off on every message: Swarm tracks them itself.
  */
-import { IdentityExistsError, MailProviderError, type ProviderQuota } from './errors';
+import { askProvider, IdentityExistsError, MailProviderError, type ProviderQuota } from './errors';
 import { formatAddress, type MailAdapter, type OutgoingMail, type SentMail } from './index';
 import {
   type CreatedIdentity,
@@ -29,6 +30,7 @@ interface PostmarkConfig {
   fetch?: typeof fetch;
   /** Tests only. */
   baseUrl?: string;
+  timeoutMs?: number;
 }
 
 /** ErrorCodes meaning the account can't send: a bad token, or approval still pending or refused. */
@@ -125,18 +127,22 @@ export class PostmarkClient implements DomainIdentities {
     path: string,
     body?: unknown,
   ): Promise<T> {
-    const res = await this.fetcher(`${this.base}${path}`, {
-      method,
-      headers: {
-        accept: 'application/json',
-        ...(token === 'server'
-          ? { 'x-postmark-server-token': this.config.serverToken }
-          : { 'x-postmark-account-token': this.config.accountToken }),
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    const { res, text } = await askProvider(
+      this.fetcher,
+      `${this.base}${path}`,
+      {
+        method,
+        headers: {
+          accept: 'application/json',
+          ...(token === 'server'
+            ? { 'x-postmark-server-token': this.config.serverToken }
+            : { 'x-postmark-account-token': this.config.accountToken }),
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: body === undefined ? null : JSON.stringify(body),
       },
-      body: body === undefined ? null : JSON.stringify(body),
-    });
-    const text = await res.text();
+      this.config.timeoutMs,
+    );
     let parsed: { ErrorCode?: number; Message?: string } = {};
     try {
       parsed = text ? (JSON.parse(text) as typeof parsed) : {};
@@ -160,6 +166,23 @@ export class PostmarkClient implements DomainIdentities {
       throw new PostmarkError(502, 0, 'Postmark accepted the email without an id');
     }
     return result.MessageID;
+  }
+
+  /**
+   * POST /email/batch. The request answers 200 even when Postmark refuses some of its messages;
+   * each answer is a MessageID, or the error for that message. Null: accepted without an id.
+   */
+  async sendEmails(bodies: Record<string, unknown>[]): Promise<(string | null | PostmarkError)[]> {
+    const answers = await this.request<
+      { ErrorCode?: number; Message?: string; MessageID?: string }[]
+    >('server', 'POST', '/email/batch', bodies);
+    return bodies.map((_, i) => {
+      const answer = Array.isArray(answers) ? answers[i] : undefined;
+      if (answer?.ErrorCode) {
+        return new PostmarkError(422, answer.ErrorCode, answer.Message ?? 'Postmark refused it');
+      }
+      return answer?.MessageID ?? null;
+    });
   }
 
   private async findDomain(name: string): Promise<PostmarkDomain | null> {
@@ -244,19 +267,24 @@ export class PostmarkClient implements DomainIdentities {
 export class PostmarkMail implements MailAdapter {
   /** Postmark publishes no rate per second, so this stays as cautious as Resend's. */
   readonly maxConcurrency = 8;
+  /** Postmark takes 500 at once; a Broadcast batch is 50. */
+  readonly maxBatch = 50;
 
   constructor(
     private readonly client: PostmarkClient,
     private readonly messageIdDomain: string,
   ) {}
 
-  async send(mail: OutgoingMail): Promise<SentMail> {
-    const messageId = mail.messageId ?? `${crypto.randomUUID()}@${this.messageIdDomain}`;
+  private messageId(mail: OutgoingMail): string {
+    return mail.messageId ?? `${crypto.randomUUID()}@${this.messageIdDomain}`;
+  }
+
+  private body(mail: OutgoingMail, messageId: string): Record<string, unknown> {
     // List-Unsubscribe(-Post), Feedback-ID and X-Swarm-* pass through as they are.
     const headers = Object.entries({ ...mail.headers, 'Message-ID': `<${messageId}>` }).map(
       ([Name, Value]) => ({ Name, Value }),
     );
-    const id = await this.client.sendEmail({
+    return {
       From: formatAddress(mail.from),
       To: mail.to,
       Subject: mail.subject,
@@ -270,7 +298,19 @@ export class PostmarkMail implements MailAdapter {
         mail.category === 'broadcast' ? POSTMARK_BROADCAST_STREAM : POSTMARK_TRANSACTIONAL_STREAM,
       TrackOpens: false,
       TrackLinks: 'None',
-    });
-    return { messageId: id };
+    };
+  }
+
+  async send(mail: OutgoingMail): Promise<SentMail> {
+    return { messageId: await this.client.sendEmail(this.body(mail, this.messageId(mail))) };
+  }
+
+  async sendMany(mails: OutgoingMail[]): Promise<(SentMail | MailProviderError)[]> {
+    const ids = mails.map((mail) => this.messageId(mail));
+    const answers = await this.client.sendEmails(mails.map((mail, i) => this.body(mail, ids[i]!)));
+    // Accepted without an id still went out: Swarm's own id stands in, so nobody is mailed twice.
+    return answers.map((answer, i) =>
+      answer instanceof PostmarkError ? answer : { messageId: answer ?? ids[i]! },
+    );
   }
 }

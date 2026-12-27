@@ -4,6 +4,7 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "version": "0.0.0",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./limit-windows": "./src/limit-windows.ts"

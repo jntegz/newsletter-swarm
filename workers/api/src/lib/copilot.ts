@@ -13,7 +13,7 @@ import {
   type CopilotRequestStart,
   VAULT_HELD_KEY,
 } from '@swarm/engine';
-import { D1FlagStore, FlagService, type FlagContext, type FlagKey } from '@swarm/flags';
+import { cachedFlags, type FlagContext, type FlagKey } from '@swarm/flags';
 import { ApiError } from '@swarm/runtime';
 import { vaultFetch } from '@swarm/vault';
 import { env, type AppContext } from './context';
@@ -31,7 +31,7 @@ interface KeyRow {
 
 export async function flagOn(c: AppContext, key: FlagKey, context: FlagContext): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled(key, context);
+  return cachedFlags(e).enabled(key, context);
 }
 
 export const loadKey = (db: D1Database, workspaceId: string) =>

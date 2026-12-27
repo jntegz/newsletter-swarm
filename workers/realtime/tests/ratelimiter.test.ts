@@ -1,5 +1,5 @@
-import { env, runDurableObjectAlarm } from 'cloudflare:test';
-import { describe, expect, it } from 'vitest';
+import { env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import { describe, expect, it, vi } from 'vitest';
 
 const limiter = (name: string) => env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(name));
 const MINUTE = 60_000;
@@ -36,11 +36,40 @@ describe('RateLimiter', () => {
     expect((await limiter('b').hit(1, MINUTE, T0 + 1)).allowed).toBe(true);
   });
 
-  it('forgets a key when its alarm fires', async () => {
+  it('forgets a key when its alarm fires after both windows', async () => {
     const stub = limiter('forget');
-    await stub.hit(1, MINUTE, Date.now());
-    expect((await stub.hit(1, MINUTE, Date.now())).allowed).toBe(false);
+    const past = Date.now() - 3 * MINUTE;
+    await stub.hit(1, MINUTE, past);
+    expect((await stub.hit(1, MINUTE, past)).allowed).toBe(false);
+    // Already due, so it may have run by itself.
+    await runDurableObjectAlarm(stub);
+    await vi.waitFor(() =>
+      runInDurableObject(stub, async (_, state) => {
+        expect(await state.storage.get('w')).toBeUndefined();
+        expect(await state.storage.getAlarm()).toBeNull();
+      }),
+    );
+    expect((await stub.hit(1, MINUTE, past)).allowed).toBe(true);
+  });
+
+  it('keeps a key that is still in use when an earlier alarm fires, and sets the next one', async () => {
+    const stub = limiter('early-alarm');
+    const now = Date.now();
+    await stub.hit(1, MINUTE, now);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect((await stub.hit(1, MINUTE, Date.now())).allowed).toBe(true);
+    expect((await stub.hit(1, MINUTE, now)).allowed).toBe(false);
+    await runInDurableObject(stub, async (_, state) => {
+      expect(await state.storage.getAlarm()).toBe(now - (now % MINUTE) + 2 * MINUTE);
+    });
+  });
+
+  it('sets one alarm, not one per hit', async () => {
+    const stub = limiter('alarms');
+    const alarm = () => runInDurableObject(stub, (_, state) => state.storage.getAlarm());
+    await stub.hit(10, MINUTE, T0);
+    const first = await alarm();
+    // The next window's hits would have moved it.
+    await stub.hit(10, MINUTE, T0 + MINUTE + 1);
+    expect(await alarm()).toBe(first);
   });
 });

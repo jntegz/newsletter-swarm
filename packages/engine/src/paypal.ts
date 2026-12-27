@@ -9,6 +9,7 @@ import { DAY_MS, recompute, recordPayment, type LedgerScope } from './payments-s
 import { all, first, newIdFor, run } from './db';
 import type { PaymentsContext } from './payments';
 import { sendPaymentNotice } from './payments-mail';
+import { isErasedAddress } from './privacy';
 import { takeUsage } from './usage';
 import type { PrivacyKeys, ProviderFetch } from './vault-ports';
 export type PayPalMode = 'live' | 'sandbox';
@@ -565,7 +566,17 @@ async function onActivated(ctx: PayPalContext, resource: Record<string, unknown>
   const subscriber = resource.subscriber as { email_address?: unknown } | undefined;
   const email = text(subscriber?.email_address)?.toLowerCase() ?? row.email;
   const memberId = await resolveBuyer(scope, row, email, true);
-  if (!memberId) return 'ignored' as const;
+  if (!memberId) {
+    // Asked again on its own: resolveBuyer also finds nobody when PayPal named no address or the
+    // Member went away in between, and only an erasure is a reason to stop someone's payments.
+    const erased =
+      email !== null &&
+      (await isErasedAddress(ctx.db, ctx.account.workspace_id, email, ctx.fieldKeys));
+    // Failing makes PayPal deliver it again, and shows it to the operator as unfinished.
+    if (!erased) throw new PayPalError('Nobody was found to give this subscription to.', 409);
+    await cancelForErasedBuyer(ctx, paypalId, reference);
+    return 'processed' as const;
+  }
   await run(
     ctx.db,
     `INSERT INTO member_subscriptions (id, channel_id, member_id, level_id, price_id, source, status,
@@ -598,6 +609,41 @@ async function onActivated(ctx: PayPalContext, resource: Record<string, unknown>
     await askBuyerToConfirm({ db: ctx.db, now: ctx.now, ...ctx.notices }, memberId);
   }
   return 'processed' as const;
+}
+
+/**
+ * Someone paid with an address that was erased (Privacy Center), so there is no Member to give
+ * the access to and never will be. Left running, PayPal would go on charging them for nothing.
+ * When PayPal can't cancel it now, this throws, so the event is delivered and tried again.
+ */
+async function cancelForErasedBuyer(ctx: PayPalContext, paypalId: string, reference: string) {
+  const subscription = `/v1/billing/subscriptions/${encodeURIComponent(paypalId)}`;
+  try {
+    await ctx.api.request('POST', `${subscription}/cancel`, {
+      reason: 'This membership could not be set up',
+    });
+  } catch (error) {
+    // PayPal refuses to cancel twice, so an earlier delivery (or the buyer) may have done it.
+    const { status } = await ctx.api
+      .request('GET', subscription)
+      .catch((): Record<string, unknown> => ({}));
+    if (status !== 'CANCELLED' && status !== 'EXPIRED') throw error;
+  }
+  // No longer open, so reconcilePayPal stops asking about it.
+  await run(
+    ctx.db,
+    `UPDATE checkout_sessions SET status = 'expired'
+      WHERE reference = ?1 AND channel_id = ?2 AND status = 'open'`,
+    reference,
+    ctx.account.channel_id,
+  );
+  // Ids only: this line goes to the console directly, so nothing redacts it. What was paid is
+  // the publisher's to refund, in PayPal.
+  console.error('paypal subscription canceled: its buyer was erased', {
+    channelId: ctx.account.channel_id,
+    subscriptionId: paypalId,
+    reference,
+  });
 }
 
 /** Billing has stopped. Access lasts for what was paid: the lifecycle job ends it after that. */
@@ -967,8 +1013,10 @@ export interface PayPalReconcileResult {
  * sample of Channels) asks PayPal, within PAYPAL_RECONCILE_READS_PER_CHANNEL reads per Channel,
  * about (1) recent checkouts that PayPal never reported as activated, and (2) a random share of
  * the subscriptions Swarm thinks are running. What PayPal
- * says goes through handlePayPalEvent as a synthetic event (`RECONCILE-<id>-<status>`), so it is
- * applied once, by the same rules as the webhook, and recorded in paypal_events. A missed
+ * says goes through handlePayPalEvent as a synthetic event (`RECONCILE-<id>-<status>-<since>`),
+ * so it is applied once, by the same rules as the webhook, and recorded in paypal_events. `since`
+ * is when PayPal says the status began: a subscription can be suspended again after a payment
+ * revived it, and the second time must not pass for the first. A missed
  * activation grants access late rather than never; a missed cancellation, expiry or suspension
  * ends or suspends it. A known subscription PayPal reports active is left alone: only ends are
  * taken from a read. Never run against PayPal itself (docs/deployment.md); the state names are
@@ -983,7 +1031,7 @@ export async function reconcilePayPal(
   const unfinished = await first<{ n: number }>(
     db,
     `SELECT count(*) AS n FROM paypal_events
-      WHERE status = 'failed' OR (status = 'received' AND received_at < ?1)`,
+      WHERE status IN ('received', 'failed') AND (status = 'failed' OR received_at < ?1)`,
     now - PAYPAL_STUCK_EVENT_MS,
   );
   result.unfinished = unfinished?.n ?? 0;
@@ -1016,8 +1064,11 @@ export async function reconcilePayPal(
       const status = text(resource.status)?.toUpperCase() ?? '';
       const type = RECONCILED_EVENT[status];
       if (!type || text(resource.id) !== paypalId || (endsOnly && status === 'ACTIVE')) return;
+      // Without a time, once a day: applying a status twice changes nothing, missing it does.
+      const since =
+        text(resource.status_update_time)?.slice(0, 40) ?? new Date(now).toISOString().slice(0, 10);
       const outcome = await handlePayPalEvent(ctx, {
-        id: `RECONCILE-${paypalId}-${status}`,
+        id: `RECONCILE-${paypalId}-${status}-${since}`,
         event_type: type,
         resource,
       }).catch(() => 'failed' as const);

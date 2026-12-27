@@ -989,8 +989,11 @@ export async function fanOutWebhooks(
 
 /** A claimed attempt holds the row this long (longer than the request timeout). */
 export const WEBHOOK_LEASE_MS = 60_000;
-/** The sweep re-queues work this overdue (a queued message is normally on time). */
-export const WEBHOOK_SWEEP_GRACE_MS = 60_000;
+/**
+ * The sweep re-queues work this overdue. A queued message is normally on time, so by then it is
+ * lost, or behind a backlog that a second message for the same delivery would only add to.
+ */
+export const WEBHOOK_SWEEP_GRACE_MS = 5 * 60_000;
 /** Queue delays are approximate: a message this early may still claim. */
 const EARLY_MS = 5_000;
 /**
@@ -998,42 +1001,72 @@ const EARLY_MS = 5_000;
  * so a burst to one slow endpoint can't fill the webhooks queue's consumers. Owner decision.
  */
 export const WEBHOOK_ENDPOINT_MAX_CONCURRENT = 4;
-/** A delivery that found its endpoint busy asks again after this long, without using an attempt. */
-export const WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS = 5;
+/**
+ * A delivery that found its endpoint busy asks again after this long, up to twice as long so that
+ * the ones waiting don't all come back together, without using an attempt.
+ */
+export const WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS = 20;
+/** A delivery whose attempt broke off on our side (the vault, D1) may be tried again after this. */
+export const WEBHOOK_BROKEN_RETRY_SECONDS = 30;
 
-/** A place among the endpoint's WEBHOOK_ENDPOINT_MAX_CONCURRENT, or null when all are taken. */
-async function takeEndpointLease(
+/**
+ * Claims a due delivery together with a place among its endpoint's
+ * WEBHOOK_ENDPOINT_MAX_CONCURRENT, or puts it off until `busyUntil` when all are taken, in one
+ * trip: with a slow endpoint most deliveries end here, again and again. Null when the delivery is
+ * not due, finished or held by another attempt.
+ */
+async function claimDelivery(
   db: D1Database,
-  endpointId: string,
+  deliveryId: string,
+  busyUntil: number,
   now: number,
-): Promise<string | null> {
-  const id = crypto.randomUUID();
+): Promise<{ delivery: WebhookDeliveryRow; lease: string | null } | null> {
+  const lease = crypto.randomUUID();
   // D1 runs one write at a time, so the count and the insert can't interleave with another's.
-  const [, inserted] = await db.batch([
-    db
-      .prepare('DELETE FROM webhook_endpoint_leases WHERE endpoint_id = ?1 AND expires_at <= ?2')
-      .bind(endpointId, now),
+  const [, inserted, claimed] = await db.batch([
     db
       .prepare(
-        `INSERT INTO webhook_endpoint_leases (id, endpoint_id, expires_at) SELECT ?1, ?2, ?3
-          WHERE (SELECT count(*) FROM webhook_endpoint_leases
-                  WHERE endpoint_id = ?2 AND expires_at > ?4) < ?5`,
+        `DELETE FROM webhook_endpoint_leases
+          WHERE endpoint_id = (SELECT endpoint_id FROM webhook_deliveries WHERE id = ?1)
+            AND expires_at <= ?2`,
       )
-      .bind(id, endpointId, now + WEBHOOK_LEASE_MS, now, WEBHOOK_ENDPOINT_MAX_CONCURRENT),
+      .bind(deliveryId, now),
+    db
+      .prepare(
+        `INSERT INTO webhook_endpoint_leases (id, endpoint_id, expires_at)
+         SELECT ?1, d.endpoint_id, ?3 FROM webhook_deliveries d
+          WHERE d.id = ?2 AND d.status IN ('pending', 'retrying')
+            AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?4)
+            AND (SELECT count(*) FROM webhook_endpoint_leases l
+                  WHERE l.endpoint_id = d.endpoint_id AND l.expires_at > ?5) < ?6`,
+      )
+      .bind(
+        lease,
+        deliveryId,
+        now + WEBHOOK_LEASE_MS,
+        now + EARLY_MS,
+        now,
+        WEBHOOK_ENDPOINT_MAX_CONCURRENT,
+      ),
+    db
+      .prepare(
+        `UPDATE webhook_deliveries
+            SET next_attempt_at =
+                  CASE WHEN EXISTS (SELECT 1 FROM webhook_endpoint_leases WHERE id = ?1) THEN ?3 ELSE ?4 END,
+                updated_at = ?5
+          WHERE id = ?2 AND status IN ('pending', 'retrying')
+            AND (next_attempt_at IS NULL OR next_attempt_at <= ?6)
+          RETURNING *`,
+      )
+      .bind(lease, deliveryId, now + WEBHOOK_LEASE_MS, busyUntil, now, now + EARLY_MS),
   ]);
-  return inserted?.meta.changes ? id : null;
+  const delivery = (claimed?.results as WebhookDeliveryRow[] | undefined)?.[0];
+  if (!delivery) return null;
+  return { delivery, lease: inserted?.meta.changes ? lease : null };
 }
 
-/** Puts a delivery back for later without using an attempt, and queues it for then. */
-async function deferDelivery(env: WebhooksEnv, deliveryId: string, until: number, now: number) {
-  await run(
-    env.DB,
-    `UPDATE webhook_deliveries SET next_attempt_at = ?1, updated_at = ?2
-      WHERE id = ?3 AND status IN ('pending', 'retrying')`,
-    until,
-    now,
-    deliveryId,
-  );
+/** Queues a delivery for `until`. A message that can't be queued is left to the sweep. */
+async function queueFor(env: WebhooksEnv, deliveryId: string, until: number, now: number) {
   await env.WEBHOOKS_QUEUE.send(
     { type: 'webhook_delivery', deliveryId },
     { delaySeconds: Math.max(1, Math.ceil((until - now) / 1000)) },
@@ -1192,18 +1225,56 @@ export async function deliverWebhook(
   now: number = Date.now(),
 ): Promise<DeliveryOutcome> {
   const db = env.DB;
-  const delivery = await first<WebhookDeliveryRow>(
-    db,
-    `UPDATE webhook_deliveries SET next_attempt_at = ?1, updated_at = ?2
-      WHERE id = ?3 AND status IN ('pending', 'retrying')
-        AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)
-      RETURNING *`,
-    now + WEBHOOK_LEASE_MS,
-    now,
-    deliveryId,
-    now + EARLY_MS,
-  );
-  if (!delivery) return 'skipped';
+  const busyUntil =
+    now + Math.round(WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000 * (1 + Math.random()));
+  const claim = await claimDelivery(db, deliveryId, busyUntil, now);
+  if (!claim) return 'skipped';
+  const { delivery, lease } = claim;
+  // The endpoint already has its most deliveries in flight. Test sends and redrives take a place
+  // like any other delivery.
+  if (!lease) {
+    await queueFor(env, delivery.id, busyUntil, now);
+    return 'deferred';
+  }
+  let held = true;
+  const giveBack = async () => {
+    if (!held) return;
+    held = false;
+    // One that can't be given back ends by itself after WEBHOOK_LEASE_MS.
+    await run(db, 'DELETE FROM webhook_endpoint_leases WHERE id = ?1', lease).catch(
+      () => undefined,
+    );
+  };
+  try {
+    return await attemptDelivery(env, delivery, giveBack, now);
+  } catch (error) {
+    // Not the endpoint's doing. The queue sends the message again; without this it would find the
+    // delivery still claimed and leave it to the sweep. Only while the claim is ours: an attempt
+    // that was recorded has its own next time.
+    await run(
+      db,
+      'UPDATE webhook_deliveries SET next_attempt_at = ?1 WHERE id = ?2 AND next_attempt_at = ?3',
+      now + WEBHOOK_BROKEN_RETRY_SECONDS * 1000,
+      delivery.id,
+      now + WEBHOOK_LEASE_MS,
+    ).catch(() => undefined);
+    throw error;
+  } finally {
+    await giveBack();
+  }
+}
+
+/**
+ * The attempt of a claimed delivery that has its place at the endpoint. `giveBack` frees the
+ * place as soon as the endpoint has answered; the caller does it for every other way out.
+ */
+async function attemptDelivery(
+  env: WebhooksEnv,
+  delivery: WebhookDeliveryRow,
+  giveBack: () => Promise<void>,
+  now: number,
+): Promise<DeliveryOutcome> {
+  const db = env.DB;
   const endpoint = await first<WebhookEndpointRow>(
     db,
     'SELECT * FROM webhook_endpoints WHERE id = ?1',
@@ -1244,6 +1315,21 @@ export async function deliverWebhook(
       return 'canceled';
     }
   }
+  // The workspace has spent its share of waiting on its endpoints this minute: try again in the
+  // next one, without using an attempt, so its slow endpoints don't hold other tenants' deliveries.
+  const deferUntil = await outboundWaitDeferral(db, endpoint.workspace_id, now);
+  if (deferUntil !== null) {
+    await run(
+      db,
+      `UPDATE webhook_deliveries SET next_attempt_at = ?1, updated_at = ?2
+        WHERE id = ?3 AND status IN ('pending', 'retrying')`,
+      deferUntil,
+      now,
+      delivery.id,
+    );
+    await queueFor(env, delivery.id, deferUntil, now);
+    return 'deferred';
+  }
   const attempt = delivery.attempts + 1;
 
   const problem = webhookEndpointUrlProblem(endpoint.url, env.ENVIRONMENT);
@@ -1268,21 +1354,6 @@ export async function deliverWebhook(
     return 'failed';
   }
 
-  // The workspace has spent its share of waiting on its endpoints this minute: try again in the
-  // next one, without using an attempt, so its slow endpoints don't hold other tenants' deliveries.
-  const deferUntil = await outboundWaitDeferral(db, endpoint.workspace_id, now);
-  if (deferUntil !== null) {
-    await deferDelivery(env, delivery.id, deferUntil, now);
-    return 'deferred';
-  }
-  // The endpoint already has its most deliveries in flight: a few seconds later, still without
-  // using an attempt. Test sends and redrives take a place like any other delivery.
-  const lease = await takeEndpointLease(db, endpoint.id, now);
-  if (!lease) {
-    await deferDelivery(env, delivery.id, now + WEBHOOK_ENDPOINT_BUSY_RETRY_SECONDS * 1000, now);
-    return 'deferred';
-  }
-
   let result: PostResult;
   try {
     result = await post(
@@ -1292,9 +1363,7 @@ export async function deliverWebhook(
       delivery.payload_json,
     );
   } finally {
-    await run(db, 'DELETE FROM webhook_endpoint_leases WHERE id = ?1', lease).catch(
-      () => undefined,
-    );
+    await giveBack();
   }
   // Waiting is charged to the workspace whatever the answer, a slow success included.
   await chargeOutboundWait(db, endpoint.workspace_id, result.latencyMs ?? 0, now);
@@ -1408,14 +1477,21 @@ ${lines.map((line) => `<p style="font-size:15px;line-height:1.55;margin:0 0 16px
   return to.length;
 }
 
-/** Re-queues pending and retrying deliveries that are overdue. Returns how many. */
+/**
+ * Re-queues pending and retrying deliveries that are overdue. Returns how many. They become due
+ * now, so the next run looks at the ones behind them, and one whose message is still waiting in a
+ * backlog gets another only after the whole grace again, not every minute.
+ */
 export async function sweepWebhooks(env: WebhooksEnv, now: number = Date.now()): Promise<number> {
   const due = await all<{ id: string }>(
     env.DB,
-    `SELECT id FROM webhook_deliveries
-      WHERE status IN ('pending', 'retrying') AND next_attempt_at <= ?1
-      ORDER BY next_attempt_at LIMIT 500`,
+    `UPDATE webhook_deliveries SET next_attempt_at = ?2, updated_at = ?2
+      WHERE id IN (SELECT id FROM webhook_deliveries
+                    WHERE status IN ('pending', 'retrying') AND next_attempt_at <= ?1
+                    ORDER BY next_attempt_at LIMIT 500)
+      RETURNING id`,
     now - WEBHOOK_SWEEP_GRACE_MS,
+    now,
   );
   await enqueue(
     env.WEBHOOKS_QUEUE,

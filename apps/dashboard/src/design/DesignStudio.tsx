@@ -35,7 +35,7 @@ import * as Icon from '../icons';
 import { useSiteStudio } from '../pages/SiteStudio';
 import { useTabStatus } from '../shell/tabStatus';
 import { useToast } from '../shell/toast';
-import { useUnsavedGuard } from '../shell/UnsavedBar';
+import { useUnsavedGuard } from '../shell/unsaved';
 import { useDisclosure } from '../shell/useDisclosure';
 import { CodePanel } from './CodePanel';
 import { sameDesign, whenSaved, type ThemeChoice } from './draft';
@@ -289,7 +289,8 @@ function Studio({
     return () => window.removeEventListener('keydown', onKey);
   }, [draft, canEdit]);
 
-  useUnsavedGuard(draft.save.state !== 'saved');
+  // Leaving for another page is fine: the draft saves as the studio closes.
+  useUnsavedGuard(draft.save.state !== 'saved', { savedOnLeave: true });
   useTabStatus(draft.save.state === 'error' ? 'Not saved' : null);
 
   // The preview: a fresh address after every stored draft, and for each audience.

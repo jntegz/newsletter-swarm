@@ -16,6 +16,7 @@
  * at-least-once window is a worker dying between the provider accepting a message and the
  * delivery row being written, which the reaper resolves after the claim times out.
  */
+import { retryRead } from '@swarm/db';
 import {
   SERVICE_STOPPED_RETRY,
   effectivePerSecond,
@@ -31,7 +32,9 @@ import {
   unsubscribeHeaders,
   type DedicatedSending,
   type MailAdapter,
+  type OutgoingMail,
   type ProviderQuota,
+  type SentMail,
 } from '@swarm/mail';
 import { toBroadcast, toDispatchSummary } from './api-shapes';
 import { askLinks, askOptionIds } from './asks';
@@ -71,7 +74,6 @@ import {
   quotaResetsAt,
   turnLimits,
   type MailLimiter,
-  type StoredLimits,
 } from './sending-limits';
 import { compileSmartBlocks, smartBlocksForRange } from './smartblocks';
 import type { DispatchRow } from './start';
@@ -179,6 +181,11 @@ export class RetryLater extends Error {
 const RETRY_DELAY_SECONDS = 30;
 /** Sends in flight per batch when the adapter doesn't say (SES: 10). */
 const DEFAULT_CONCURRENCY = 10;
+/**
+ * The most email, in characters, one request for many carries: a round is built in memory, and a
+ * worker has 128 MB for everything it is doing.
+ */
+const REQUEST_CHARS = 5_000_000;
 /**
  * How long one message may wait its turns before the rest go back on the queue. A consumer holds
  * up to ten messages and has a wall-clock limit, and waiting costs it duration.
@@ -817,6 +824,128 @@ async function giveBackTurns(pacer: MailLimiter, countedAt: number[]): Promise<v
   }
 }
 
+/** One recipient's email, ready to go. */
+interface Prepared {
+  recipient: Claimed;
+  deliveryId: string;
+  tracked: boolean;
+  mail: OutgoingMail;
+}
+
+type Recorded =
+  | { kind: 'sent'; recipient: Claimed; deliveryId: string; providerId: string; tracked: boolean }
+  | { kind: 'failed'; recipient: Claimed; deliveryId: string; error: string; tracked: boolean };
+
+/** What became of one recipient's email. Only 'sent' and 'failed' are final. */
+type Outcome =
+  | Recorded
+  | { kind: 'retry'; recipient: Claimed; error: string; retryAfterSeconds: number | null }
+  | { kind: 'quota'; recipient: Claimed; error: string; quota: ProviderQuota }
+  | { kind: 'halt'; recipient: Claimed; error: string };
+
+const isRecorded = (outcome: Outcome): outcome is Recorded =>
+  outcome.kind === 'sent' || outcome.kind === 'failed';
+
+function outcomeOf(item: Prepared, answer: SentMail | Error): Outcome {
+  const { recipient, deliveryId, tracked } = item;
+  if (!(answer instanceof Error)) {
+    return { kind: 'sent', recipient, deliveryId, providerId: answer.messageId, tracked };
+  }
+  const classified = classifySendError(answer);
+  if (classified.kind === 'failed') return { ...classified, recipient, deliveryId, tracked };
+  return { ...classified, recipient };
+}
+
+const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
+
+const sendAlone = (mail: MailAdapter, item: Prepared): Promise<Outcome> =>
+  mail.send(item.mail).then(
+    (sent) => outcomeOf(item, sent),
+    (error: unknown) => outcomeOf(item, asError(error)),
+  );
+
+/**
+ * One request for the whole round. Null when the service refused the request over what is in it:
+ * none of it went out, and the caller sends each email on its own.
+ */
+async function sendTogether(mail: MailAdapter, items: Prepared[]): Promise<Outcome[] | null> {
+  if (items.length === 1) return [await sendAlone(mail, items[0]!)];
+  try {
+    const answers = await mail.sendMany!(items.map((item) => item.mail));
+    return items.map((item, i) => outcomeOf(item, answers[i]!));
+  } catch (error) {
+    if (classifySendError(error).kind === 'failed') return null;
+    return items.map((item) => outcomeOf(item, asError(error)));
+  }
+}
+
+/**
+ * Records a round of emails the service answered for: their Deliveries, their recipients' status
+ * and the send's counters, in one transaction. Running it again changes nothing: a recipient who
+ * already has an outcome is not counted twice, and the first Delivery stays.
+ */
+async function recordOutcomes(
+  db: D1Database,
+  broadcast: Pick<BroadcastRow, 'id' | 'channel_id'>,
+  outcomes: Recorded[],
+  now: number,
+): Promise<void> {
+  const ids = (kind: Recorded['kind']) =>
+    JSON.stringify(outcomes.filter((o) => o.kind === kind).map((o) => o.recipient.member_id));
+  const open = (list: string) =>
+    `(SELECT count(*) FROM broadcast_recipients
+       WHERE broadcast_id = ?1 AND status NOT IN ('sent', 'failed')
+         AND member_id IN (SELECT value FROM json_each(${list})))`;
+  await db.batch([
+    // Someone deleted since the claim leaves their Delivery without a Member, as a later delete would.
+    db
+      .prepare(
+        `INSERT INTO deliveries (id, broadcast_id, channel_id, member_id, email, provider_message_id, status, error, sent_at, tracked)
+         SELECT json_extract(o.value, '$.id'), ?1, ?2,
+                (SELECT m.id FROM members m WHERE m.id = json_extract(o.value, '$.member')),
+                json_extract(o.value, '$.email'), json_extract(o.value, '$.provider'),
+                json_extract(o.value, '$.status'), json_extract(o.value, '$.error'), ?3,
+                json_extract(o.value, '$.tracked')
+           FROM json_each(?4) o
+          WHERE true ON CONFLICT (broadcast_id, member_id) DO NOTHING`,
+      )
+      .bind(
+        broadcast.id,
+        broadcast.channel_id,
+        now,
+        JSON.stringify(
+          outcomes.map((o) => ({
+            id: o.deliveryId,
+            member: o.recipient.member_id,
+            email: o.recipient.email,
+            provider: o.kind === 'sent' ? o.providerId : null,
+            status: o.kind,
+            error: o.kind === 'failed' ? o.error : null,
+            tracked: o.tracked ? 1 : 0,
+          })),
+        ),
+      ),
+    // Before the statuses below change, so the recipients still open are the ones to count.
+    db
+      .prepare(
+        `UPDATE broadcasts SET sent_count = sent_count + ${open('?2')},
+                failed_count = failed_count + ${open('?3')}, last_progress_at = ?4
+          WHERE id = ?1`,
+      )
+      .bind(broadcast.id, ids('sent'), ids('failed'), now),
+    ...(['sent', 'failed'] as const)
+      .filter((kind) => outcomes.some((o) => o.kind === kind))
+      .map((kind) =>
+        db
+          .prepare(
+            `UPDATE broadcast_recipients SET status = ?2
+              WHERE broadcast_id = ?1 AND member_id IN (SELECT value FROM json_each(?3))`,
+          )
+          .bind(broadcast.id, kind, ids(kind)),
+      ),
+  ]);
+}
+
 async function sendBatch(
   ctx: PipelineContext,
   message: Extract<SendMessage, { type: 'batch' }>,
@@ -919,26 +1048,23 @@ async function sendBatch(
     return;
   }
 
-  const links = await linkTargets(db, broadcastId);
-  // Tracking (docs/privacy-controls.md): what the send froze, narrowed by what the publication
-  // allows now (a Flow email's Broadcast lives on), and off for anyone who asked not to be tracked.
-  const tracking = await trackingFor(
-    db,
-    broadcast,
-    claimed.map((recipient) => recipient.member_id),
-  );
-  const variants = broadcast.split_test_id
-    ? await splitVariants(db, broadcast.split_test_id)
-    : null;
-  const base = linkBase(config, await channelLinkDomain(db, broadcast.channel_id));
-  // A paid Channel sends through its own configuration set (created on its first send).
-  const configurationSet = await sendingConfigurationSet(
-    db,
-    ctx.dedicated,
-    broadcast.channel_id,
-    now,
-    (message, fields) => ctx.log?.(message, fields),
-  );
+  const [links, tracking, variants, linkDomain, configurationSet] = await Promise.all([
+    linkTargets(db, broadcastId),
+    // Tracking (docs/privacy-controls.md): what the send froze, narrowed by what the publication
+    // allows now (a Flow email's Broadcast lives on), and off for anyone who asked not to be tracked.
+    trackingFor(
+      db,
+      broadcast,
+      claimed.map((recipient) => recipient.member_id),
+    ),
+    broadcast.split_test_id ? splitVariants(db, broadcast.split_test_id) : null,
+    channelLinkDomain(db, broadcast.channel_id),
+    // A paid Channel sends through its own configuration set (created on its first send).
+    sendingConfigurationSet(db, ctx.dedicated, broadcast.channel_id, now, (message, fields) =>
+      ctx.log?.(message, fields),
+    ),
+  ]);
+  const base = linkBase(config, linkDomain);
   const fromDomain = broadcast.from_address.split('@')[1] as string;
   // One-tap poll options in the frozen templates; each recipient gets links signed for them.
   const pollOptions = askOptionIds(
@@ -947,13 +1073,6 @@ async function sendBatch(
     broadcast.teaser_html ?? '',
     broadcast.teaser_text ?? '',
   );
-
-  type Outcome =
-    | { kind: 'sent'; recipient: Claimed; deliveryId: string; providerId: string; tracked: boolean }
-    | { kind: 'failed'; recipient: Claimed; deliveryId: string; error: string; tracked: boolean }
-    | { kind: 'retry'; recipient: Claimed; error: string; retryAfterSeconds: number | null }
-    | { kind: 'quota'; recipient: Claimed; error: string; quota: ProviderQuota }
-    | { kind: 'halt'; recipient: Claimed; error: string };
 
   // Profile fields, only when this email asks for one. Encrypted fields never go into mail.
   const asksForFields = [broadcast.html, broadcast.subject, broadcast.teaser_html]
@@ -970,7 +1089,7 @@ async function sendBatch(
   const { trackKeys, bounceKeys } = config;
   if (!trackKeys || !bounceKeys)
     throw new Error('the send pipeline needs TRACK_KEYS and BOUNCE_KEYS');
-  const sendOne = async (recipient: Claimed): Promise<Outcome> => {
+  const prepare = async (recipient: Claimed): Promise<Prepared> => {
     const deliveryId = newIdFor('delivery', now);
     const tracked = !tracking.optedOut.has(recipient.member_id);
     // Without click tracking a link is the address itself: nothing passes through Swarm.
@@ -1031,46 +1150,100 @@ async function sendBatch(
       },
       ask: (optionId) => polls?.get(optionId) ?? null,
     });
-    try {
-      const sent = await ctx.mail.send({
-        category: 'broadcast',
-        from: { name: broadcast.from_name, address: broadcast.from_address },
-        to: recipient.email,
-        replyTo: broadcast.reply_to ?? broadcast.from_address,
-        subject: filled.subject,
-        html: filled.html,
-        text: filled.text,
-        messageId: `${deliveryId}@${fromDomain}`,
-        // Its own code: the unsubscribe code is in the body, and a bounce suppresses workspace-wide.
-        returnPath: `bounce+${await bounceCode(bounceKeys, deliveryId)}@${config.unsubscribeMailDomain}`,
-        headers: {
-          ...unsubscribeHeaders(unsubscribeUrl, `unsub+${code}@${config.unsubscribeMailDomain}`),
-          'Feedback-ID': `${broadcast.id}:${broadcast.channel_id}:broadcast:swarm`,
-          'X-Swarm-Delivery': deliveryId,
-        },
-        tags: { broadcast: broadcast.id, channel: broadcast.channel_id, delivery: deliveryId },
-        ...(configurationSet ? { configurationSet } : {}),
-      });
-      return { kind: 'sent', recipient, deliveryId, providerId: sent.messageId, tracked };
-    } catch (error) {
-      const classified = classifySendError(error);
-      if (classified.kind === 'failed') return { ...classified, recipient, deliveryId, tracked };
-      return { ...classified, recipient };
-    }
+    const mail: OutgoingMail = {
+      category: 'broadcast',
+      from: { name: broadcast.from_name, address: broadcast.from_address },
+      to: recipient.email,
+      replyTo: broadcast.reply_to ?? broadcast.from_address,
+      subject: filled.subject,
+      html: filled.html,
+      text: filled.text,
+      messageId: `${deliveryId}@${fromDomain}`,
+      // Its own code: the unsubscribe code is in the body, and a bounce suppresses workspace-wide.
+      returnPath: `bounce+${await bounceCode(bounceKeys, deliveryId)}@${config.unsubscribeMailDomain}`,
+      headers: {
+        ...unsubscribeHeaders(unsubscribeUrl, `unsub+${code}@${config.unsubscribeMailDomain}`),
+        'Feedback-ID': `${broadcast.id}:${broadcast.channel_id}:broadcast:swarm`,
+        'X-Swarm-Delivery': deliveryId,
+      },
+      tags: { broadcast: broadcast.id, channel: broadcast.channel_id, delivery: deliveryId },
+      ...(configurationSet ? { configurationSet } : {}),
+    };
+    return { recipient, deliveryId, tracked, mail };
   };
 
-  // A few in flight at a time (the adapter's maxConcurrency: SES 10, Resend 8) keeps a batch
-  // inside the provider's per-second rate. With a per-second limit, each chunk takes its turn
-  // from the install's pacer; without one, a single turn counts the whole batch.
-  const stored: StoredLimits | null = ctx.limits ? null : await loadSendingLimits(db);
+  // Emails go out in rounds. A service with a request for many (sendMany) gets a round in one;
+  // any other gets a few at a time (the adapter's maxConcurrency: SES 10, Mailgun 8), which keeps
+  // a batch inside its per-second rate. With a per-second limit, each round takes its turn from
+  // the install's pacer, so a slow limit means small rounds; without one, a single turn counts
+  // the whole batch.
+  const [stored, sharedInstall] = await Promise.all([
+    ctx.limits ? null : loadSendingLimits(db),
+    // Several workspaces on this install: large sends are admitted in parts (SEND_ADMISSION_SHARE).
+    ctx.limiter ? installIsShared(db).catch(() => false) : false,
+  ]);
   const limits = ctx.limits ?? stored!.limits;
   const rate = effectivePerSecond(limits, ctx.maxPerSecond);
-  const concurrency = Math.max(
-    1,
-    Math.min(ctx.mail.maxConcurrency ?? DEFAULT_CONCURRENCY, rate ?? Number.MAX_SAFE_INTEGER),
+  const withinRate = (n: number) => Math.max(1, Math.floor(Math.min(n, rate ?? n)));
+  const concurrency = withinRate(ctx.mail.maxConcurrency ?? DEFAULT_CONCURRENCY);
+  const largest = Math.max(
+    ...[broadcast, ...(variants?.values() ?? [])].map(
+      (v) => (v.html?.length ?? 0) + (v.text?.length ?? 0),
+    ),
+    (broadcast.teaser_html?.length ?? 0) + (broadcast.teaser_text?.length ?? 0),
   );
-  const step = rate ? concurrency : claimed.length;
+  const together = ctx.mail.sendMany
+    ? withinRate(Math.min(ctx.mail.maxBatch ?? BATCH_SIZE, Math.floor(REQUEST_CHARS / largest)))
+    : 1;
+  const step = rate ? Math.max(concurrency, together) : claimed.length;
   const outcomes: Outcome[] = [];
+  const stopping = () => outcomes.some((o) => o.kind === 'halt' || o.kind === 'quota');
+
+  // Every round is recorded as soon as it is answered, not at the end of the batch: a bounce or a
+  // click can come back within seconds, and a worker that dies mid-batch must not leave emails
+  // that went out looking unsent. The next round goes out meanwhile, one write behind.
+  let unrecorded: Recorded[] = [];
+  let recording: Promise<void> = Promise.resolve();
+  const writeRound = async () => {
+    const round = unrecorded;
+    unrecorded = [];
+    try {
+      await recordOutcomes(db, broadcast, round, now);
+    } catch (error) {
+      // Kept for the next write; the last one, after the loop, is the one that may fail the batch.
+      unrecorded = [...round, ...unrecorded];
+      ctx.log?.('could not record a round of emails yet', {
+        broadcastId,
+        error: (error as Error).message,
+      });
+    }
+  };
+  const record = async (answered: Outcome[]) => {
+    outcomes.push(...answered);
+    await recording;
+    unrecorded.push(...answered.filter(isRecorded));
+    if (unrecorded.length) recording = writeRound();
+  };
+  /** Sends these in rounds and returns those not tried because the service said stop. */
+  const deliver = async (recipients: Claimed[], inOne: boolean): Promise<Claimed[]> => {
+    const size = inOne ? together : concurrency;
+    for (let i = 0; i < recipients.length; i += size) {
+      if (stopping()) return recipients.slice(i);
+      const round = recipients.slice(i, i + size);
+      const prepared = await Promise.all(round.map(prepare));
+      const answered = await (inOne
+        ? sendTogether(ctx.mail, prepared)
+        : Promise.all(prepared.map((item) => sendAlone(ctx.mail, item))));
+      if (answered) await record(answered);
+      else {
+        // One message the service refuses can refuse the whole request, and then none of it went
+        // out. On their own, only that one fails.
+        const left = await deliver(round, false);
+        if (left.length) return [...left, ...recipients.slice(i + size)];
+      }
+    }
+    return [];
+  };
   // Recipients a turn didn't grant, and why: back to the queue or waiting. Nothing is wrong with them.
   let held: { recipients: Claimed[]; turn: LimitTurn } | null = null;
   // Recipients not tried because the provider stopped or ran out of quota earlier in the batch.
@@ -1082,9 +1255,6 @@ async function sendBatch(
   // When the pacer counted each recipient's email, for those granted a turn.
   const countedAt = new Map<string, number>();
   const batchStarted = Date.now();
-  // Several workspaces on this install: large sends are admitted in parts (SEND_ADMISSION_SHARE).
-  const sharedInstall = pacer ? await installIsShared(db).catch(() => false) : false;
-  const stopping = () => outcomes.some((o) => o.kind === 'halt' || o.kind === 'quota');
   for (let i = 0; i < claimed.length; i += step) {
     const slice = claimed.slice(i, i + step);
     if (stopping()) {
@@ -1126,14 +1296,9 @@ async function sendBatch(
     }
     const going = slice.slice(0, allowed);
     const started = Date.now();
-    for (let j = 0; j < going.length; j += concurrency) {
-      if (stopping()) {
-        // Granted and counted, but not sent: given back below.
-        untried = going.slice(j);
-        break;
-      }
-      outcomes.push(...(await Promise.all(going.slice(j, j + concurrency).map(sendOne))));
-    }
+    // Those left over were granted and counted, but not sent: given back below.
+    // The last round's write is waited for even when making the next email failed.
+    untried = await deliver(going, together > 1).finally(() => recording);
     if (held || untried.length) break;
     // Keeps to the rate when the pacer isn't there to; throttling answers still come back here.
     if (!pacing && rate && i + step < claimed.length) {
@@ -1143,82 +1308,51 @@ async function sendBatch(
   }
   if (held && untried.length) held = { ...held, recipients: [...untried, ...held.recipients] };
 
-  const statements: D1PreparedStatement[] = [];
-  let sent = 0;
-  let failed = 0;
-  for (const outcome of outcomes) {
-    const memberId = outcome.recipient.member_id;
-    if (outcome.kind === 'sent' || outcome.kind === 'failed') {
-      const ok = outcome.kind === 'sent';
-      if (ok) sent++;
-      else failed++;
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO deliveries (id, broadcast_id, channel_id, member_id, email, provider_message_id, status, error, sent_at, tracked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (broadcast_id, member_id) DO NOTHING`,
-          )
-          .bind(
-            outcome.deliveryId,
-            broadcastId,
-            broadcast.channel_id,
-            memberId,
-            outcome.recipient.email,
-            ok ? outcome.providerId : null,
-            ok ? 'sent' : 'failed',
-            ok ? null : outcome.error,
-            now,
-            outcome.tracked ? 1 : 0,
-          ),
-        db
-          .prepare(
-            `UPDATE broadcast_recipients SET status = ?1 WHERE broadcast_id = ?2 AND member_id = ?3`,
-          )
-          .bind(ok ? 'sent' : 'failed', broadcastId, memberId),
-      );
-    } else if (outcome.kind === 'retry') {
-      // Not sent: back to pending so the retried message (or the reaper) can claim it again.
-      statements.push(
-        db
-          .prepare(
-            `UPDATE broadcast_recipients SET status = 'pending', claimed_at = NULL WHERE broadcast_id = ?1 AND member_id = ?2`,
-          )
-          .bind(broadcastId, memberId),
-      );
-    }
-  }
+  // Safe to run again after any failure, so a moment without the database doesn't lose the round.
+  if (unrecorded.length)
+    await retryRead(() => recordOutcomes(db, broadcast, unrecorded, now), 4, 50);
+
+  const sent = outcomes.filter((o) => o.kind === 'sent').length;
+  const retries = outcomes.filter((o) => o.kind === 'retry');
   // The account, not the recipient, held these back: the claim is undone as if it never happened.
   const notTried = [
     ...outcomes.filter((o) => o.kind === 'quota' || o.kind === 'halt').map((o) => o.recipient),
     ...(held?.recipients ?? untried),
   ];
-  if (notTried.length) {
+  const statements: D1PreparedStatement[] = [];
+  if (retries.length || notTried.length) {
+    // Back to pending, so the retried message (or the reaper) can claim them again.
     statements.push(
       db
         .prepare(
-          `UPDATE broadcast_recipients SET status = 'pending', claimed_at = NULL, attempts = max(0, attempts - 1)
+          `UPDATE broadcast_recipients
+              SET status = 'pending', claimed_at = NULL,
+                  attempts = CASE WHEN member_id IN (SELECT value FROM json_each(?3))
+                                  THEN max(0, attempts - 1) ELSE attempts END
             WHERE broadcast_id = ?1 AND member_id IN (SELECT value FROM json_each(?2))`,
         )
-        .bind(broadcastId, JSON.stringify(notTried.map((r) => r.member_id))),
+        .bind(
+          broadcastId,
+          JSON.stringify([...retries.map((o) => o.recipient), ...notTried].map((r) => r.member_id)),
+          JSON.stringify(notTried.map((r) => r.member_id)),
+        ),
+      db
+        .prepare('UPDATE broadcasts SET last_progress_at = ?1 WHERE id = ?2')
+        .bind(now, broadcastId),
     );
   }
-  statements.push(
-    db
-      .prepare(
-        `UPDATE broadcasts SET sent_count = sent_count + ?1, failed_count = failed_count + ?2, last_progress_at = ?3 WHERE id = ?4`,
-      )
-      .bind(sent, failed, now, broadcastId),
-  );
-  await db.batch(statements);
-  if (sent > 0 && broadcast.waiting_for) await clearFinishedWait(db, broadcastId, now);
   // Its share came round again: no longer waiting for capacity.
   if (sent > 0 && !held?.turn.share) {
-    await run(
-      db,
-      'UPDATE broadcasts SET share_wait_since = NULL, share_wait_until = NULL WHERE id = ?1 AND share_wait_since IS NOT NULL',
-      broadcastId,
+    statements.push(
+      db
+        .prepare(
+          'UPDATE broadcasts SET share_wait_since = NULL, share_wait_until = NULL WHERE id = ?1 AND share_wait_since IS NOT NULL',
+        )
+        .bind(broadcastId),
     );
   }
+  if (statements.length) await db.batch(statements);
+  if (sent > 0 && broadcast.waiting_for) await clearFinishedWait(db, broadcastId, now);
 
   // What the pacer counted for emails that didn't go out is given back: those it granted that the
   // provider didn't take, and those granted but never tried.
@@ -1233,7 +1367,6 @@ async function sendBatch(
     if (counted.length) await giveBackTurns(pacer, counted);
   }
 
-  const retries = outcomes.filter((o) => o.kind === 'retry');
   const waiting = [...retries.map((o) => o.recipient), ...notTried];
   const halt = outcomes.find((o) => o.kind === 'halt');
   const quota = outcomes.find((o) => o.kind === 'quota');
@@ -1403,16 +1536,20 @@ async function pauseFor(
 /** Marks the Broadcast finished once the snapshot and fan-out are done and nothing is in flight. */
 export async function maybeComplete(ctx: PipelineContext, broadcastId: string): Promise<void> {
   const { db } = ctx;
-  const broadcast = await loadForStep(ctx, broadcastId);
+  // Every batch asks, and only the last one gets past this, so it reads none of the email itself.
   // A Flow Broadcast stays open while its Flow version can send; the Flows engine closes it.
-  if (!live(broadcast) || broadcast.kind === 'flow') return;
-  if (!broadcast.snapshot_done || !broadcast.fanout_done) return;
-  const open = await first(
+  const finished = await first(
     db,
-    `SELECT 1 FROM broadcast_recipients WHERE broadcast_id = ?1 AND status IN ('pending', 'sending') LIMIT 1`,
+    `SELECT 1 FROM broadcasts b
+      WHERE b.id = ?1 AND b.status IN ('queued', 'sending') AND b.kind <> 'flow'
+        AND b.snapshot_done = 1 AND b.fanout_done = 1
+        AND NOT EXISTS (SELECT 1 FROM broadcast_recipients r
+                         WHERE r.broadcast_id = b.id AND r.status IN ('pending', 'sending'))`,
     broadcastId,
   );
-  if (open) return;
+  if (!finished) return;
+  const broadcast = await loadForStep(ctx, broadcastId);
+  if (!live(broadcast)) return;
   const now = clock(ctx);
   const done = await first<{ status: string }>(
     db,

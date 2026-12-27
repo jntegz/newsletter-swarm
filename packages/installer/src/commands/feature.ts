@@ -17,7 +17,7 @@ export type FeatureCommand = { action: 'list' } | { action: 'set'; key: FlagKey;
 
 const USAGE = 'Run `pnpm swarm feature list` for the features you can change.';
 const DELAY =
-  'A change can take up to a minute to reach everyone, and up to six minutes on website pages that are already stored.';
+  'A change can take up to 30 seconds to reach everyone, and up to six minutes on website pages that are already stored.';
 const PAID = 'Copilot uses a paid AI service.';
 const NO_GATE = 'Nothing checks this one: the plain subscribe form always works.';
 const isCopilot = (key: FlagKey) => key.startsWith('copilot');

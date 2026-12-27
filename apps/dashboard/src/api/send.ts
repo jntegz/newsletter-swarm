@@ -31,11 +31,18 @@ import type {
   SkipRamp,
   UpdateRamp,
 } from '@swarm/domain';
-import { keepPreviousData, queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  queryOptions,
+  useMutation,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { fitsKeepalive } from '../editor/saveQueue';
 import { api, request } from './client';
 import { flowKeys } from './flows';
+import { reconnectDelay, waitingInterval } from './polling';
 
 export const sendKeys = {
   dispatches: (channelId: string) => ['channels', channelId, 'dispatches'] as const,
@@ -202,7 +209,6 @@ export function useArchivePosts(channelId: string) {
   });
 }
 
-/** Saves without refetching the document, so the editor never jumps under the cursor. */
 /**
  * Sends a save as the page closes. Best effort: the answer never reaches this page, and a post too
  * big for a keepalive request stays unsent, which is why the page warns before it closes.
@@ -215,11 +221,34 @@ export function saveDispatchOnLeave(id: string, input: UpdateDispatch): boolean 
   return true;
 }
 
+const PREFLIGHT_EVERY_MS = 5000;
+/** For each post, when its pre-send checks were last asked for again and the refresh still to come. */
+const preflightAsked = new Map<string, { at: number; later?: ReturnType<typeof setTimeout> }>();
+
+/**
+ * Has the pre-send checks read again after a save. They count the whole audience, and an autosave
+ * comes every second or two, so for text (`typing`) that is at most every 5 seconds, the last time
+ * after the last save. A save of who gets the post isn't held back: the count is what someone
+ * reads before they send.
+ */
+function refreshPreflight(client: QueryClient, id: string, typing: boolean) {
+  const asked = preflightAsked.get(id);
+  const ask = () => {
+    clearTimeout(preflightAsked.get(id)?.later);
+    preflightAsked.set(id, { at: Date.now() });
+    void client.invalidateQueries({ queryKey: sendKeys.preflight(id) });
+  };
+  const wait = typing && asked ? asked.at + PREFLIGHT_EVERY_MS - Date.now() : 0;
+  if (wait <= 0) ask();
+  else if (!asked?.later) preflightAsked.set(id, { at: asked!.at, later: setTimeout(ask, wait) });
+}
+
+/** Saves without refetching the document, so the editor never jumps under the cursor. */
 export function useSaveDispatch(id: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: UpdateDispatch) => api.patch<Dispatch>(`/api/v1/dispatches/${id}`, input),
-    onSuccess: (dispatch) => {
+    onSuccess: (dispatch, input) => {
       // Saves overlap: the editor autosaves while the send route saves the audience, each with its
       // own mutation. An older answer arriving last must not put back what a newer save changed:
       // the page would lose the audience, and the next change would save that loss for real.
@@ -229,7 +258,7 @@ export function useSaveDispatch(id: string) {
           : dispatch,
       );
       void client.invalidateQueries({ queryKey: sendKeys.revisions(id) });
-      void client.invalidateQueries({ queryKey: sendKeys.preflight(id) });
+      refreshPreflight(client, id, input.content !== undefined);
       void client.invalidateQueries({ queryKey: sendKeys.dispatches(dispatch.channelId) });
       // An automation's canvas shows its emails' subjects.
       if (dispatch.flowId) {
@@ -239,13 +268,33 @@ export function useSaveDispatch(id: string) {
   });
 }
 
+/**
+ * What a publication's pages show that changes with its posts: the posts lists, their counts and
+ * the calendar, Home's figures, today's warm-up use, the posts of a series and of a feed, and how
+ * many posts a website section or an author has.
+ */
+const POST_KEYS = [
+  sendKeys.dispatches,
+  sendKeys.overview,
+  sendKeys.ramps,
+  (channelId: string) => ['channels', channelId, 'series'],
+  (channelId: string) => ['channels', channelId, 'feed-sources'],
+  (channelId: string) => ['channels', channelId, 'site', 'sections'],
+  (channelId: string) => ['channels', channelId, 'site', 'authors'],
+];
+
 function useDispatchAction<I, O>(id: string, call: (input: I) => Promise<O>) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: call,
-    onSuccess: () => {
+    onSuccess: (answer) => {
+      // The calendar acts on posts whose document was never read; those answer with the post.
+      const channelId =
+        client.getQueryData<Dispatch>(sendKeys.dispatch(id))?.channelId ??
+        (answer as Partial<Dispatch> | undefined)?.channelId;
       void client.invalidateQueries({ queryKey: ['dispatches', id] });
-      void client.invalidateQueries({ queryKey: ['channels'] });
+      if (!channelId) return void client.invalidateQueries({ queryKey: ['channels'] });
+      for (const key of POST_KEYS) void client.invalidateQueries({ queryKey: key(channelId) });
     },
   });
 }
@@ -289,16 +338,29 @@ export const useDeleteDispatch = (id: string) =>
 // ---- Broadcasts ------------------------------------------------------------------------------
 
 const LIVE = new Set(['queued', 'sending']);
+/** The send monitor's close code for "connect again, so your access is checked again". */
+const RECHECK_CODE = 4001;
+
 /**
  * Polls every 2 seconds while the Broadcast is live. With the send monitor socket open, polling
- * drops to a 30-second safety net.
+ * drops to a 30-second safety net, and while the send waits for a limit to about once a minute.
  */
 export const broadcastQuery = (id: string, streaming = false) =>
   queryOptions({
     queryKey: sendKeys.broadcast(id),
     queryFn: ({ signal }) => api.get<BroadcastReport>(`/api/v1/broadcasts/${id}`, signal),
-    refetchInterval: (query) =>
-      query.state.data && LIVE.has(query.state.data.status) ? (streaming ? 30_000 : 2000) : false,
+    refetchInterval: ({ state: { data } }) => {
+      if (!data || !LIVE.has(data.status)) return false;
+      if (data.waiting) return waitingInterval(data.waiting.until);
+      return streaming ? 30_000 : 2000;
+    },
+  });
+
+/** A Broadcast going out, for Home, which only says whether it waits: once a minute until it ends. */
+export const broadcastOnHomeQuery = (id: string) =>
+  queryOptions({
+    ...broadcastQuery(id),
+    refetchInterval: ({ state: { data } }) => (data && !LIVE.has(data.status) ? false : 60_000),
   });
 
 /**
@@ -308,21 +370,27 @@ export const broadcastQuery = (id: string, streaming = false) =>
 export function useLiveBroadcast(id: string, live: boolean): boolean {
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
-  // The monitor closes a socket every few minutes (4001) so access is checked again on the way
-  // back in; reconnecting goes through the api worker's checks.
-  const [connection, setConnection] = useState(0);
   useEffect(() => {
     if (!live || typeof WebSocket === 'undefined') return;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const socket = new WebSocket(`${scheme}://${location.host}/api/v1/broadcasts/${id}/live`);
-    let statsRefreshedAt = 0;
+    let socket: WebSocket;
     let reconnect: ReturnType<typeof setTimeout> | undefined;
-    socket.onopen = () => setOpen(true);
-    socket.onclose = (event) => {
+    let openedAt = 0;
+    let failures = 0;
+    let statsRefreshedAt = 0;
+
+    const onClose = (event: CloseEvent) => {
       setOpen(false);
-      if (event.code === 4001) reconnect = setTimeout(() => setConnection((n) => n + 1), 1000);
+      // The monitor closes a socket every few minutes (4001) so access is checked again on the way
+      // back in; reconnecting goes through the api worker's checks. Any other close is a deploy, a
+      // lost network or a refusal. One that comes soon after opening counts as a failure too, or a
+      // server that takes a socket and drops it would be asked again without a pause.
+      if (openedAt && Date.now() - openedAt > 30_000) failures = 0;
+      openedAt = 0;
+      const wait = event.code === RECHECK_CODE ? 1000 : reconnectDelay(++failures);
+      reconnect = setTimeout(connect, wait);
     };
-    socket.onmessage = (event) => {
+    const onMessage = (event: MessageEvent) => {
       let progress: BroadcastProgress;
       try {
         progress = JSON.parse(String(event.data)) as BroadcastProgress;
@@ -357,21 +425,47 @@ export function useLiveBroadcast(id: string, live: boolean): boolean {
       }
       if (!LIVE.has(status)) void client.invalidateQueries({ queryKey: sendKeys.broadcast(id) });
     };
+    function connect() {
+      socket = new WebSocket(`${scheme}://${location.host}/api/v1/broadcasts/${id}/live`);
+      socket.onopen = () => {
+        openedAt = Date.now();
+        setOpen(true);
+      };
+      socket.onclose = onClose;
+      socket.onmessage = onMessage;
+    }
+    connect();
     return () => {
       clearTimeout(reconnect);
       socket.onclose = null;
       socket.close();
       setOpen(false);
     };
-  }, [client, id, live, connection]);
+  }, [client, id, live]);
   return open;
 }
 
-export const broadcastStatsQuery = (id: string, live: boolean) =>
+/**
+ * A send's figures, counted from every email of it, so no more often than they are read: `moving`
+ * while emails go out, a slow refresh on the report of a finished or waiting send. Coming back to
+ * the tab doesn't count them once more, since the next refresh is at most a minute away.
+ */
+export const broadcastStatsQuery = (id: string, moving: boolean) =>
   queryOptions({
     queryKey: [...sendKeys.broadcast(id), 'stats'],
     queryFn: ({ signal }) => api.get<BroadcastStats>(`/api/v1/broadcasts/${id}/stats`, signal),
-    refetchInterval: live ? 5000 : 60_000,
+    refetchInterval: moving ? 5000 : 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+/** The same figures for Home: a finished send, so read on a visit and never polled. */
+export const finishedStatsQuery = (id: string) =>
+  queryOptions({
+    ...broadcastStatsQuery(id, false),
+    refetchInterval: false,
+    // Home stays open for days: coming back to it reads them again, at most once a minute.
+    refetchOnWindowFocus: true,
+    staleTime: 60_000,
   });
 
 /** The sent email with clicks marked. Slower than the stats: a change reloads the framed email. */
@@ -381,14 +475,19 @@ export const broadcastClickMapQuery = (id: string, live: boolean) =>
     queryFn: ({ signal }) =>
       api.get<BroadcastClickMap>(`/api/v1/broadcasts/${id}/click-map`, signal),
     refetchInterval: live ? 30_000 : 60_000,
+    refetchOnWindowFocus: false,
   });
 
-/** Member growth and the latest Broadcasts with their opens and clicks, for the Overview. */
+/**
+ * Member growth and the latest Broadcasts with their opens and clicks, for the Overview. Counted
+ * from every email of those sends, so not again for each switch between tabs.
+ */
 export const channelOverviewQuery = (channelId: string) =>
   queryOptions({
     queryKey: sendKeys.overview(channelId),
     queryFn: ({ signal }) =>
       api.get<ChannelOverview>(`/api/v1/channels/${channelId}/overview`, signal),
+    staleTime: 60_000,
   });
 
 export function useResendUnopened(id: string) {

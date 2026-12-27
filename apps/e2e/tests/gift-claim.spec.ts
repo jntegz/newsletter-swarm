@@ -2,15 +2,8 @@
 // reader session is started, whatever address is typed, because a buyer could name their own
 // address and pass the claim link on. The Member signs in with the usual emailed link.
 import { expect, test, type BrowserContext } from '@playwright/test';
-import { enableChannelFlag, forgetCached, signIn } from './helpers';
-import {
-  linkIn,
-  nextMail,
-  openUntil,
-  paidPublication,
-  siteUrl,
-  workspaceOf,
-} from './subscriber-links';
+import { enableChannelFlag, signIn } from './helpers';
+import { linkIn, nextMail, openUntil, paidPublication, siteUrl } from './subscriber-links';
 
 /** Whether this browser holds a reader session for the publication's website. */
 const readerSession = async (context: BrowserContext) =>
@@ -31,9 +24,7 @@ test('claiming a Gift Pass signs nobody in; the Member signs in by emailed link'
   await page.goto('/');
   await signIn(page, request, `gifts-${stamp}@example.com`);
   const channelId = await paidPublication(page, name, slug, []);
-  // The dashboard has read this publication's flags already; the cached copy is shared.
   enableChannelFlag('gift_passes', channelId);
-  forgetCached(`flags:v1:${await workspaceOf(page)}:${channelId}`);
 
   // The buyer pays for three months for someone else, on the dev stand-in for Checkout.
   const giving = await browser.newContext();

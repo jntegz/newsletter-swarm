@@ -28,7 +28,11 @@
  *   copies on its request (privacy.ts). A deleted Channel's destinations don't run.
  *   An object's name is the cursor it starts from, so a retried run rewrites the same objects.
  *   The cursor moves after each object is written. Rows newer than EXPORT_SETTLE_MS are left for
- *   the next run.
+ *   the next run: a Member written meanwhile is not missed, and someone who confirms within that
+ *   minute still has their earlier events sent. Events are read by seq alone, up to the first one
+ *   that is too new, so one stamped earlier than its neighbours is never jumped over. A page with
+ *   nothing to send moves the cursor too, or a quiet Channel would read everyone else's events
+ *   again on each run.
  * - A failed run sets `failing` with the error and is retried on the next due run; a success sets
  *   `active` again. Paused destinations are skipped.
  */
@@ -332,6 +336,30 @@ interface MemberLine {
 const iso = (ms: number | null) => (ms === null ? null : toIso(ms));
 const pad = (n: number, width: number) => String(n).padStart(width, '0');
 
+/**
+ * How far a run may read member_events: up to the Channel's first event newer than `settled`, or
+ * to the end of the log. seq is commit order (D1 writes one transaction at a time), so nothing can
+ * appear below it later.
+ */
+async function settledSeq(
+  db: D1Database,
+  channelId: string,
+  from: number,
+  settled: number,
+): Promise<number> {
+  const row = await first<{ seq: number }>(
+    db,
+    `SELECT max(?1, coalesce(
+              (SELECT seq - 1 FROM member_events
+                WHERE channel_id = ?3 AND seq > ?1 AND created_at > ?2 ORDER BY seq LIMIT 1),
+              (SELECT max(seq) FROM member_events), 0)) AS seq`,
+    from,
+    settled,
+    channelId,
+  );
+  return row?.seq ?? from;
+}
+
 /** Writes what changed since the cursor. Returns the number of objects written. */
 export async function runExportDestination(
   deps: ExportRunDeps,
@@ -434,8 +462,10 @@ export async function runExportDestination(
     written++;
   }
 
+  const upTo = await settledSeq(deps.db, row.channel_id, cursor.events ?? 0, settled);
   for (let n = 0; n < MAX_OBJECTS_PER_STREAM; n++) {
     const from = cursor.events ?? 0;
+    if (from >= upTo) break;
     const events = await all<{
       seq: number;
       member_id: string;
@@ -445,16 +475,20 @@ export async function runExportDestination(
     }>(
       deps.db,
       `SELECT seq, member_id, type, payload_json, created_at FROM member_events e
-        WHERE channel_id = ?1 AND seq > ?2 AND created_at <= ?3
+        WHERE channel_id = ?1 AND seq > ?2 AND seq <= ?3
           AND (?5 = 1 OR EXISTS (SELECT 1 FROM members m WHERE m.id = e.member_id AND m.status = 'active'))
         ORDER BY seq LIMIT ?4`,
       row.channel_id,
       from,
-      settled,
+      upTo,
       CHUNK,
       everyone ? 1 : 0,
     );
-    if (!events.length) break;
+    if (!events.length) {
+      cursor.events = upTo;
+      await save();
+      break;
+    }
     const body = events
       .map(
         (e) =>
@@ -468,7 +502,8 @@ export async function runExportDestination(
       )
       .join('');
     await put(target, `${config.prefix}events/${pad(from, 12)}.jsonl`, body, deps.fetch);
-    cursor.events = (events.at(-1) as { seq: number }).seq;
+    // A page that isn't full has read everything there was.
+    cursor.events = events.length < CHUNK ? upTo : (events.at(-1) as { seq: number }).seq;
     await save();
     written++;
   }

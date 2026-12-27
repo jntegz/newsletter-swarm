@@ -2,7 +2,8 @@
 // shows a calm "not turned on" state instead of an error. Each feature has a test with the flag
 // off and one with it on. The API side is covered in workers/api/tests.
 //
-// Flags are cached for a minute, so a test never flips one: each starts with a new workspace.
+// A deployed worker keeps flags for 30 seconds, so a test never flips one: each starts with a new
+// workspace.
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { DASHBOARD_PORT } from '../workers';
 import {

@@ -26,7 +26,6 @@ async function enableAuthorPages(workspaceId: string, channelId: string) {
   )
     .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
 }
 
 async function cacheVersion(channelId: string): Promise<number> {

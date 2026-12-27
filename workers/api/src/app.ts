@@ -6,7 +6,7 @@ import {
   dataEnvelope,
   idPattern,
 } from '@swarm/domain';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { useRuntime } from '@swarm/runtime';
 import { parseApiEnv } from './env';
 import { createRouter, env } from './lib/context';
@@ -136,7 +136,7 @@ export function createApp() {
     }),
     async (c) => {
       const e = env(c);
-      const flags = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).all();
+      const flags = await cachedFlags(e).all();
       return c.json(dataEnvelope(FlagsSchema).parse({ data: { flags } }), 200);
     },
   );
@@ -156,7 +156,7 @@ export function createApp() {
       const { channelId } = c.req.valid('param');
       const access = await requireChannel(c, channelId, 'viewer');
       const e = env(c);
-      const flags = await new FlagService(new D1FlagStore(e.DB, e.CACHE)).all({
+      const flags = await cachedFlags(e).all({
         workspaceId: access.workspaceId,
         channelId,
       });

@@ -5,6 +5,7 @@
  * suppression list.
  */
 import {
+  askProvider,
   IdentityExistsError,
   MailProviderError,
   retryAfterSeconds,
@@ -21,6 +22,8 @@ interface SesConfig {
   /** SNS topic for SES events; needed only to create configuration sets. */
   eventTopicArn?: string;
   fetch?: typeof fetch;
+  /** Tests only. */
+  timeoutMs?: number;
 }
 
 /** SES error codes that mean the whole account can't send: stop the Broadcast. */
@@ -233,12 +236,12 @@ export class SesClient implements DomainIdentities, DedicatedSending, Suppressio
       region: this.config.region,
       credentials: this.config.credentials,
     });
-    const res = await this.fetcher(url, {
-      method,
-      headers,
-      body: body === undefined ? null : payload,
-    });
-    const text = await res.text();
+    const { res, text } = await askProvider(
+      this.fetcher,
+      url,
+      { method, headers, body: body === undefined ? null : payload },
+      this.config.timeoutMs,
+    );
     if (!res.ok) {
       let code = res.headers.get('x-amzn-errortype')?.split(':')[0] ?? 'UnknownError';
       let message = text.slice(0, 300);

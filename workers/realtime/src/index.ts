@@ -140,6 +140,34 @@ export class SendMonitor extends DurableObject {
   }
 }
 
+/**
+ * Forgets an object's state once it is worthless. Setting an alarm costs a write, so one is set only
+ * when none is pending, and an alarm that comes too early sets the next one. (Not exported: see
+ * SOCKET_MAX_AGE_MS.)
+ */
+class ForgetAlarm {
+  private pending = false;
+
+  constructor(private readonly storage: DurableObjectStorage) {}
+
+  async at(time: number): Promise<void> {
+    if (this.pending) return;
+    if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(time);
+    this.pending = true;
+  }
+
+  /** What the object's alarm() does. True when the state was dropped. */
+  async fired(forgetAt: number | undefined): Promise<boolean> {
+    this.pending = false;
+    if (forgetAt !== undefined && forgetAt > Date.now()) {
+      await this.at(forgetAt);
+      return false;
+    }
+    await this.storage.deleteAll();
+    return true;
+  }
+}
+
 interface RateLimitResult {
   allowed: boolean;
   /** Estimated hits left in the window after this one. */
@@ -153,6 +181,8 @@ interface WindowState {
   start: number;
   current: number;
   previous: number;
+  /** When both windows are over. Absent in state stored before it existed. */
+  forgetAt?: number;
 }
 
 /**
@@ -164,6 +194,7 @@ interface WindowState {
  */
 export class RateLimiter extends DurableObject {
   private state: WindowState | null = null;
+  private readonly forget = new ForgetAlarm(this.ctx.storage);
 
   async hit(limit: number, windowMs: number, now: number = Date.now()): Promise<RateLimitResult> {
     if (!(limit > 0) || !(windowMs > 0)) throw new Error('limit and windowMs must be positive');
@@ -188,10 +219,11 @@ export class RateLimiter extends DurableObject {
       };
     }
     state.current += 1;
+    // The key is forgotten once two windows pass without a hit.
+    state.forgetAt = start + 2 * windowMs;
     this.state = state;
     await this.ctx.storage.put('w', state);
-    // Forget the key once two windows pass without a hit.
-    await this.ctx.storage.setAlarm(start + 2 * windowMs);
+    await this.forget.at(state.forgetAt);
     return {
       allowed: true,
       remaining: Math.max(0, Math.floor(limit - estimate - 1)),
@@ -200,8 +232,8 @@ export class RateLimiter extends DurableObject {
   }
 
   override async alarm(): Promise<void> {
-    this.state = null;
-    await this.ctx.storage.deleteAll();
+    const state = this.state ?? (await this.ctx.storage.get<WindowState>('w'));
+    if (await this.forget.fired(state?.forgetAt)) this.state = null;
   }
 }
 
@@ -221,7 +253,15 @@ interface BucketState {
   tokens: number;
   /** When `tokens` was last brought up to date, in ms. */
   at: number;
+  /** When the bucket is full again. Absent in state stored before it existed. */
+  fullAt?: number;
 }
+
+/**
+ * The /v2 bucket is saved after this share of a minute's allowance rather than on every request:
+ * an object is only evicted after about ten idle seconds, and those refill what wasn't saved.
+ */
+const BUCKET_SAVE_SHARE = 1 / 6;
 
 /**
  * The /v2 token bucket (Phase 7), one object per API principal (named "v2:<kind>:<id>" by the api
@@ -232,6 +272,8 @@ interface BucketState {
  */
 export class ApiRateLimiter extends DurableObject {
   private state: BucketState | null = null;
+  private unsaved = 0;
+  private readonly forget = new ForgetAlarm(this.ctx.storage);
 
   async take(
     perMinute: number,
@@ -246,7 +288,7 @@ export class ApiRateLimiter extends DurableObject {
     const tokens = saved ? Math.min(capacity, saved.tokens + elapsed * perMs) : capacity;
     const fullIn = (left: number) => Math.ceil((capacity - left) / perMs / 1000);
     if (tokens < 1) {
-      this.state = { tokens, at: now };
+      this.state = { tokens, at: now, fullAt: now + fullIn(tokens) * 1000 };
       return {
         allowed: false,
         limit: capacity,
@@ -256,10 +298,16 @@ export class ApiRateLimiter extends DurableObject {
       };
     }
     const left = tokens - 1;
-    this.state = { tokens: left, at: now };
-    await this.ctx.storage.put('b', this.state);
-    // Forget the principal once its bucket would be full again.
-    await this.ctx.storage.setAlarm(now + Math.max(1, fullIn(left)) * 1000);
+    // The principal is forgotten once its bucket would be full again.
+    const fullAt = now + Math.max(1, fullIn(left)) * 1000;
+    this.state = { tokens: left, at: now, fullAt };
+    this.unsaved += 1;
+    // The first request is always saved: the alarm has something to forget.
+    if (!saved || this.unsaved >= Math.max(1, Math.floor(perMinute * BUCKET_SAVE_SHARE))) {
+      this.unsaved = 0;
+      await this.ctx.storage.put('b', this.state);
+      await this.forget.at(fullAt);
+    }
     return {
       allowed: true,
       limit: capacity,
@@ -270,8 +318,10 @@ export class ApiRateLimiter extends DurableObject {
   }
 
   override async alarm(): Promise<void> {
+    const state = this.state ?? (await this.ctx.storage.get<BucketState>('b'));
+    if (!(await this.forget.fired(state?.fullAt))) return;
     this.state = null;
-    await this.ctx.storage.deleteAll();
+    this.unsaved = 0;
   }
 }
 

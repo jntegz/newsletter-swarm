@@ -65,7 +65,6 @@ import { errors, idParam, jsonBody, noContent, ok } from '../lib/openapi';
 import { accountChangeMail, recoveryCodeUsedMail, type AccountChange } from '../lib/security-mail';
 import {
   clearSessionCookie,
-  forgetCachedSessions,
   holdOtherSessions,
   markSecondFactor,
   revokeAllSessions,
@@ -717,7 +716,6 @@ security.openapi(
     await run(e.DB, 'DELETE FROM passkeys WHERE id = ?1', passkeyId);
     await dropRecoveryIfNoFactor(e, auth.operatorId);
     await recordAccountEvent(c, auth.operatorId, 'operator.passkey_removed', { method: 'passkey' });
-    await forgetCachedSessions(e, auth.operatorId);
     await notifyAccountChange(c, auth, 'passkey_removed');
     return c.body(null, 204);
   },
@@ -827,7 +825,6 @@ security.openapi(
     await run(e.DB, 'DELETE FROM totp_secrets WHERE operator_id = ?1', auth.operatorId);
     await dropRecoveryIfNoFactor(e, auth.operatorId);
     await recordAccountEvent(c, auth.operatorId, 'operator.totp_disabled', { method: 'totp' });
-    await forgetCachedSessions(e, auth.operatorId);
     await notifyAccountChange(c, auth, 'totp_disabled');
     return c.body(null, 204);
   },

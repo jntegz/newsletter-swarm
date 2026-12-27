@@ -4,7 +4,7 @@ import { SELF, env } from 'cloudflare:test';
 import { SCOPE_LABELS, newId, type OAuthApp, type OAuthGrant, type SeatRole } from '@swarm/domain';
 import { DevMailbox } from '@swarm/mail';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { call, createChannel, json, seatAs, signIn, type Session } from './helpers';
+import { call, createChannel, freshFactor, json, seatAs, signIn, type Session } from './helpers';
 import { data, errorCode } from './money-helpers';
 import {
   REDIRECT,
@@ -84,7 +84,7 @@ describe('OAuth apps', () => {
   });
 
   it('keeps to the plan limit when many apps are registered at once', async () => {
-    const s = await signIn();
+    const s = await freshFactor(await signIn());
     await setPlan(s.workspaceId, 'free');
     // The test runtime runs the first request of a burst on its own, so a read goes first and
     // the registrations start together.
@@ -133,7 +133,7 @@ describe('OAuth apps', () => {
   });
 
   it('refuses a homepage that is not https (http only for localhost here)', async () => {
-    const s = await signIn();
+    const s = await freshFactor(await signIn());
     await setPlan(s.workspaceId, 'pro');
     const base = { name: 'x', clientType: 'public', redirectUris: [REDIRECT] };
     const post = (homepageUrl: string) =>
@@ -793,11 +793,12 @@ describe('OAuth routes: roles and tenancy', () => {
   const sessions = {} as Record<SeatRole, Session>;
 
   beforeAll(async () => {
-    matrixOwner = await signIn();
+    matrixOwner = await freshFactor(await signIn());
     await setPlan(matrixOwner.workspaceId, 'enterprise');
     sessions.owner = matrixOwner;
+    // All of them with a recent second factor, so only the role decides.
     for (const role of ['viewer', 'author', 'editor', 'admin'] as const) {
-      sessions[role] = await seatAs(matrixOwner.workspaceId, role);
+      sessions[role] = await freshFactor(await seatAs(matrixOwner.workspaceId, role));
     }
     outsider = await signIn();
   });

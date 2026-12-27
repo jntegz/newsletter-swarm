@@ -239,33 +239,7 @@ export function localSql(sql: string) {
   }
 }
 
-/**
- * Deletes one key from the KV namespace the local workers share as CACHE (api and site both use
- * the "local" id), so the next request reads D1 again.
- */
-export function forgetCached(key: string) {
-  execFileSync(
-    'pnpm',
-    [
-      '--filter',
-      '@swarm/api',
-      'exec',
-      'wrangler',
-      'kv',
-      'key',
-      'delete',
-      key,
-      '--binding',
-      'CACHE',
-      '--local',
-      '--persist-to',
-      '../../.wrangler/state',
-    ],
-    { cwd: ROOT, stdio: 'pipe', shell: process.platform === 'win32' },
-  );
-}
-
-/** Turns a flag on for one publication, before anything has cached its flags (for a minute). */
+/** Turns a flag on for one publication; the local workers read flags fresh on every request. */
 export function enableChannelFlag(key: string, channelId: string) {
   localSql(
     `INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at) VALUES ('ff_e2e_${key}_${channelId}', '${key}', 'channel', '${channelId}', 1, ${Date.now()})`,
@@ -282,7 +256,7 @@ export function allowSiteCode(channelId: string) {
   );
 }
 
-/** Turns a flag on for one workspace, before anything has cached its flags (for a minute). */
+/** Turns a flag on for one workspace; see enableChannelFlag. */
 export function enableWorkspaceFlag(key: string, workspaceId: string) {
   localSql(
     `INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at) VALUES ('ff_e2e_${key}_${workspaceId}', '${key}', 'workspace', '${workspaceId}', 1, ${Date.now()})`,
@@ -357,4 +331,14 @@ export async function addAuthenticatorApp(page: Page): Promise<string> {
   const { secret } = await post<{ secret: string }>('/api/v1/security/totp');
   await post('/api/v1/security/totp/confirm', { code: totpCode(secret) });
   return secret;
+}
+
+/**
+ * Makes this session's last second-factor check older than the 10 minutes a standing feed
+ * accepts, as if the operator had verified a while ago.
+ */
+export function ageSecondFactorCheck(email: string) {
+  localSql(
+    `UPDATE sessions SET mfa_verified_at = mfa_verified_at - 3600000 WHERE operator_id = (SELECT id FROM operators WHERE email = '${email}') AND revoked_at IS NULL`,
+  );
 }

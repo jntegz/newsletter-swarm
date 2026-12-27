@@ -21,7 +21,7 @@ import {
   sendRequestOutcomeNotices,
   upgradeAddressMarkers,
 } from '@swarm/engine';
-import type { OutgoingMail } from '@swarm/mail';
+import { MailProviderError, type OutgoingMail } from '@swarm/mail';
 import { parseKeyring } from '@swarm/tokens';
 import { describe, expect, it } from 'vitest';
 import { runPrivacy } from '../src/handlers/privacy';
@@ -166,6 +166,52 @@ describe('erasure residue', () => {
     );
     expect(row!.error).toContain('[email]');
     expect(row!.error).not.toContain(email);
+  });
+});
+
+describe('a part of the privacy run that fails', () => {
+  it('does not stop the segment refresh or the clean-up when notices fail, and still fails the run', async () => {
+    const { workspaceId, channelId } = await seedChannel();
+    const email = address();
+    const memberId = await addMember(channelId, email);
+    const circleId = newId('circle');
+    const old = 987_654_321;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO circles (id, workspace_id, channel_id, name, rule_json, status, generation, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'Everyone', '{"field":"status","cmp":"eq","value":"active"}', 'ready', 1, 0, 0)`,
+      ).bind(circleId, workspaceId, channelId),
+      env.DB.prepare(
+        `INSERT INTO address_confirmations (id, workspace_id, channel_id, kind, email_enc, email_hash, created_at, expires_at)
+         VALUES (?1, ?2, ?3, 'export', 'e', 'h', 0, 0)`,
+      ).bind(old, workspaceId, channelId),
+    ]);
+    await createDsrRequest(env.DB, fieldKeys, {
+      workspaceId,
+      channelId,
+      memberId,
+      email,
+      kind: 'erase',
+      source: 'operator',
+      status: 'processing',
+    });
+    const db = new Proxy(env.DB, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => {
+          if (sql.includes('outcome_noticed_at IS NULL')) throw new Error('D1_ERROR: boom');
+          return target.prepare(sql);
+        };
+      },
+    });
+    const { env: jobs, queue } = jobsEnv();
+    await expect(runPrivacy({ ...jobs, DB: db }, Date.now())).rejects.toThrow('D1_ERROR: boom');
+    expect(await one('SELECT id FROM members WHERE id = ?1 AND email = ?2', memberId, email)).toBe(
+      null,
+    );
+    expect(queue.items).toContainEqual(expect.objectContaining({ circleId }));
+    expect(await one('SELECT id FROM address_confirmations WHERE id = ?1', old)).toBe(null);
   });
 });
 
@@ -494,6 +540,48 @@ describe('request outcomes', () => {
     // Once only.
     await sendRequestOutcomeNotices(d, Date.now());
     expect(sent).toHaveLength(1);
+  });
+
+  it('tries again when a notice could not be sent, and one that fails does not hold up the rest', async () => {
+    const { workspaceId, channelId } = await seedChannel();
+    const people = { outage: address(), refused: address(), fine: address() };
+    const ids: Record<string, string> = {};
+    for (const [index, [name, email]] of Object.entries(people).entries()) {
+      ids[name] = newId('dsrRequest');
+      await env.DB.prepare(
+        `INSERT INTO dsr_requests (id, workspace_id, channel_id, email_hash, email_enc, kind, source, status,
+           due_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'x', ?4, 'erase', 'member_center_unverified', 'rejected', 0, 0, ?5)`,
+      )
+        .bind(ids[name], workspaceId, channelId, await sealDsrAddress(fieldKeys, email), index)
+        .run();
+    }
+    const { sent, deps: d } = deps();
+    const failing = {
+      ...d,
+      mail: {
+        send: async (m: OutgoingMail) => {
+          if (m.to === people.outage) throw new MailProviderError(503, 'down', 'try later');
+          if (m.to === people.refused)
+            throw new MailProviderError(422, 'refused', 'no such address');
+          return d.mail.send(m);
+        },
+      },
+    };
+    await expect(sendRequestOutcomeNotices(failing, Date.now())).rejects.toThrow('try later');
+    expect(sent.map((m) => m.to)).toEqual([people.fine]);
+    const row = (id: string) =>
+      one(
+        `SELECT email_enc IS NOT NULL AS sealed, outcome_noticed_at IS NOT NULL AS noticed
+           FROM dsr_requests WHERE id = ?1`,
+        id,
+      );
+    expect(await row(ids.outage!)).toEqual({ sealed: 1, noticed: 0 });
+    // Refused for good: nobody to tell, so the address goes as it would have after the notice.
+    expect(await row(ids.refused!)).toEqual({ sealed: 0, noticed: 1 });
+    expect(await sendRequestOutcomeNotices(d, Date.now())).toMatchObject({ people: 1 });
+    expect(sent.map((m) => m.to)).toEqual([people.fine, people.outage]);
+    expect(await row(ids.outage!)).toEqual({ sealed: 0, noticed: 1 });
   });
 
   it('tells the person a failed request is delayed and keeps reminding admins until it is resolved', async () => {

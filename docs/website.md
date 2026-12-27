@@ -210,7 +210,7 @@ Dark-scheme readers get the dark colours automatically. To change a colour for t
 ## Other tabs
 
 - **Authors**: author pages with a name, photo and bio, linked from each post's byline.
-- **Analytics**: visits and most read pages, counted without cookies.
+- **Analytics**: visits and most read pages, counted without cookies. Up to 200 traffic sources a day are counted by name, the rest as "other".
 - **Cookies and code**: a cookie notice and your own analytics or verification code, when you need them.
 - **Import past issues**: bring posts over from another platform.
 - **Link Hub**: a "link in bio" page at `/links`. See [link-hub.md](link-hub.md).

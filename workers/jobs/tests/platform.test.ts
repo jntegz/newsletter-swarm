@@ -10,10 +10,11 @@ import { analyzeImport, runImport } from '../src/handlers/imports';
 import {
   VERIFY_WORKSPACES_PER_RUN,
   maintainPlatform,
+  pruneMailCounters,
   pruneMetadataClients,
   verifyAuditChains,
 } from '../src/handlers/platform';
-import { count, jobsEnv, one, seedChannel, seedImport } from './helpers';
+import { count, jobsEnv, one, planOf, seedChannel, seedImport } from './helpers';
 
 let seed: { workspaceId: string; channelId: string };
 
@@ -91,6 +92,36 @@ describe('platform housekeeping', () => {
       "SELECT key FROM api_idempotency WHERE principal = 'key:ky_1'",
     ).all<{ key: string }>();
     expect(keys.results.map((r) => r.key)).toEqual(['new']);
+  });
+
+  it('drops Direct Send counts before yesterday and expired webhook ids', async () => {
+    const now = Date.UTC(2026, 10, 4, 3);
+    await env.DB.batch([
+      ...['2026-11-02', '2026-11-03', '2026-11-04'].map((day) =>
+        env.DB.prepare(
+          'INSERT INTO direct_send_days (workspace_id, day, sends) VALUES (?1, ?2, 5)',
+        ).bind(seed.workspaceId, day),
+      ),
+      // More than one statement deletes.
+      env.DB.prepare(
+        `INSERT INTO svix_webhook_ids (id, expires_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
+         SELECT 'old:' || i, ?1 FROM n`,
+      ).bind(now - 1),
+      env.DB.prepare("INSERT INTO svix_webhook_ids (id, expires_at) VALUES ('live', ?1)").bind(now),
+    ]);
+    await maintainPlatform(jobsEnv().env, now);
+    const { results } = await env.DB.prepare(
+      'SELECT day FROM direct_send_days WHERE workspace_id = ?1 ORDER BY day',
+    )
+      .bind(seed.workspaceId)
+      .all<{ day: string }>();
+    expect(results.map((r) => r.day)).toEqual(['2026-11-03', '2026-11-04']);
+    expect(await count("SELECT count(*) AS n FROM svix_webhook_ids WHERE id LIKE 'old:%'")).toBe(0);
+    expect(await count("SELECT count(*) AS n FROM svix_webhook_ids WHERE id = 'live'")).toBe(1);
+    expect(
+      await planOf((db) => pruneMailCounters(db, now), 'DELETE FROM svix_webhook_ids'),
+    ).toContain('svix_webhook_ids_expires');
   });
 
   it('applies audit retention by plan and keeps the chain verifiable', async () => {

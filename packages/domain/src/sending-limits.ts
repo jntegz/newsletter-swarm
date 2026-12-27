@@ -137,14 +137,14 @@ export const SENDING_LIMIT_PRESETS: readonly SendingLimitPreset[] = [
   {
     key: 'resend_free',
     service: 'resend',
-    label: 'Resend free plan: 2 a second, 100 a day, 3,000 a month',
-    limits: { perSecond: 2, perHour: null, perDay: 100, perMonth: 3000 },
+    label: 'Resend free plan: 10 a second, 100 a day, 3,000 a month',
+    limits: { perSecond: 10, perHour: null, perDay: 100, perMonth: 3000 },
   },
   {
     key: 'resend_paid',
     service: 'resend',
-    label: 'Resend paid plans: 2 a second, no daily limit',
-    limits: { perSecond: 2, perHour: null, perDay: null, perMonth: null },
+    label: 'Resend paid plans: 10 a second, no daily limit',
+    limits: { perSecond: 10, perHour: null, perDay: null, perMonth: null },
   },
   {
     key: 'ses_sandbox',

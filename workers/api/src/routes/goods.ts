@@ -9,7 +9,7 @@ import {
   idPattern,
   page,
 } from '@swarm/domain';
-import { StripeError, endGoodOrder, stripeFor } from '@swarm/engine';
+import { StripeError, bumpCacheVersion, endGoodOrder, stripeFor } from '@swarm/engine';
 import { first } from '@swarm/db';
 import { ApiError } from '@swarm/runtime';
 import { requireChannel } from '../lib/access';
@@ -132,6 +132,9 @@ goods.openapi(
     const { channelId, goodId } = c.req.valid('param');
     const access = await enter(c, channelId, 'editor');
     const good = await updateGood(c, channelId, goodId, c.req.valid('json'));
+    // Like every other change readers can see. The shop's own pages aren't cached today; this keeps
+    // a page that starts to show products from showing an old price. (A new one is a draft.)
+    await bumpCacheVersion(env(c).DB, channelId);
     await audit(c, access, 'good.updated', 'good', good.id);
     return c.json({ data: good }, 200);
   },

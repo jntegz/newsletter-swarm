@@ -4,6 +4,7 @@ import { SELF, env } from 'cloudflare:test';
 import type { PayPalStatus } from '@swarm/domain';
 import {
   cancelPayPalSubscription,
+  emailHash,
   forgetPayPalTokens,
   handlePayPalEvent,
   localMemberLinks,
@@ -18,17 +19,20 @@ import {
 } from '@swarm/engine';
 import type { OutgoingMail } from '@swarm/mail';
 import { parseKeyring } from '@swarm/tokens';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { forgetProviderTokens } from '@swarm/vault';
 import { usePayPalFetchForTests } from '../src/routes/paypal';
 import { useVaultProviderFetch } from './vault-fetch';
-import { call, createChannel, seatAs, signIn } from './helpers';
+import { call, createChannel, freshFactor, seatAs, signIn as signInPlain } from './helpers';
 import { data, enableFlag, errorCode } from './money-helpers';
 import { testLinks } from './links';
 
 const SECRET = 'paypal_secret_abcd';
 const CLIENT = 'paypal_client_id_1';
 const path = (id: string) => `/api/v1/channels/${id}/payments/paypal`;
+
+/** Signed in with a second factor just proved: payment accounts need one (step-up.test.ts). */
+const signIn = async () => freshFactor(await signInPlain());
 const hook = (id: string) => `/api/v1/paypal/webhook/${id}`;
 const uid = () => crypto.randomUUID().replace(/-/g, '');
 
@@ -44,6 +48,8 @@ const paypal = {
   reads: [] as string[],
   verifications: [] as string[],
   cancelled: [] as string[],
+  /** Set to make PayPal refuse to cancel: an HTTP status. */
+  failCancel: 0,
   nextBilling: '2030-01-01T00:00:00Z',
 };
 
@@ -79,6 +85,7 @@ const fake: typeof fetch = async (input, init) => {
   }
   const cancel = /^POST \/v1\/billing\/subscriptions\/([^/]+)\/cancel$/.exec(route);
   if (cancel) {
+    if (paypal.failCancel) return Response.json({}, { status: paypal.failCancel });
     paypal.cancelled.push(cancel[1]!);
     return new Response('{}');
   }
@@ -209,6 +216,7 @@ beforeEach(() => {
   paypal.reads = [];
   paypal.verifications = [];
   paypal.cancelled = [];
+  paypal.failCancel = 0;
 });
 afterEach(() => {
   usePayPalFetchForTests(null);
@@ -653,6 +661,80 @@ describe('a subscription', () => {
   });
 });
 
+describe('a buyer whose address was erased', () => {
+  async function erased() {
+    const world = await connected();
+    const { reference, email } = await checkoutRow(world);
+    await env.DB.prepare(
+      `INSERT INTO suppressions (id, workspace_id, email, email_hash, reason, created_at)
+       VALUES (?1, ?2, ?1 || '@erased.invalid', ?3, 'manual', 0)`,
+    )
+      .bind(`sp_${uid()}`, world.owner.workspaceId, await emailHash(email))
+      .run();
+    const paypalId = `I-${uid()}`;
+    return {
+      world,
+      reference,
+      email,
+      paypalId,
+      body: activated(paypalId, reference, world.planId, email),
+    };
+  }
+  const claim = (channelId: string, id: string) =>
+    env.DB.prepare('SELECT status FROM paypal_events WHERE channel_id = ?1 AND event_id = ?2')
+      .bind(channelId, id)
+      .first<{ status: string }>();
+
+  it('is not charged again: the subscription is canceled at PayPal, and only ids are logged', async () => {
+    const { world, reference, email, paypalId, body } = await erased();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const lines = () => JSON.stringify(logged.mock.calls);
+    try {
+      expect((await deliver(world.channel.id, body)).status).toBe(200);
+      expect(paypal.cancelled).toEqual([paypalId]);
+      expect(await subscription(paypalId)).toBe(null);
+      expect(lines()).toContain(paypalId);
+      expect(lines()).toContain(world.channel.id);
+      expect(lines()).not.toContain(email);
+    } finally {
+      logged.mockRestore();
+    }
+    expect(
+      await env.DB.prepare('SELECT status FROM checkout_sessions WHERE reference = ?1')
+        .bind(reference)
+        .first(),
+    ).toEqual({ status: 'expired' });
+    expect(
+      await env.DB.prepare('SELECT 1 FROM members WHERE channel_id = ?1 AND email = ?2')
+        .bind(world.channel.id, email)
+        .first(),
+    ).toBe(null);
+  });
+
+  it('is tried again when PayPal can’t cancel now, and is done when PayPal already has', async () => {
+    const { world, paypalId, body } = await erased();
+    paypal.failCancel = 503;
+    expect((await deliver(world.channel.id, body)).status).toBeGreaterThanOrEqual(400);
+    expect(await claim(world.channel.id, body.id)).toEqual({ status: 'failed' });
+    paypal.failCancel = 422;
+    paypal.states.set(paypalId, { status: 'CANCELLED' });
+    expect((await deliver(world.channel.id, body)).status).toBe(200);
+    expect(await claim(world.channel.id, body.id)).toEqual({ status: 'processed' });
+  });
+
+  it('is the only one canceled: a buyer PayPal gave no address for is left for another try', async () => {
+    const world = await connected();
+    const { reference } = await checkoutRow(world);
+    await env.DB.prepare('UPDATE checkout_sessions SET email = NULL WHERE reference = ?1')
+      .bind(reference)
+      .run();
+    const body = activated(`I-${uid()}`, reference, world.planId, '');
+    expect((await deliver(world.channel.id, body)).status).toBeGreaterThanOrEqual(400);
+    expect(paypal.cancelled).toEqual([]);
+    expect(await claim(world.channel.id, body.id)).toEqual({ status: 'failed' });
+  });
+});
+
 describe('event claims', () => {
   const engine = async (
     world: Awaited<ReturnType<typeof connected>>,
@@ -793,7 +875,10 @@ describe('reconciling with PayPal', () => {
     const claim = await env.DB.prepare(
       'SELECT status FROM paypal_events WHERE channel_id = ?1 AND event_id = ?2',
     )
-      .bind(world.channel.id, `RECONCILE-${paypalId}-ACTIVE`)
+      .bind(
+        world.channel.id,
+        `RECONCILE-${paypalId}-ACTIVE-${new Date(now).toISOString().slice(0, 10)}`,
+      )
       .first();
     expect(claim).toEqual({ status: 'processed' });
     await reconcilePayPal(env.DB, payPalVault(), now + 60_000);
@@ -828,6 +913,49 @@ describe('reconciling with PayPal', () => {
       cancel_at_period_end: before!.cancel_at_period_end,
       current_period_end: before!.current_period_end,
     });
+  });
+
+  it.each([
+    ['when PayPal says since when', true],
+    ['when PayPal gives no time, a day later', false],
+  ])('suspends again after a payment revived it, %s', async (_, dated) => {
+    const world = await connected();
+    const { paypalId } = await subscribed(world);
+    const DAY = 86_400_000;
+    const reconcileUntil = async (from: number, done: () => Promise<boolean>) => {
+      // Channels are sampled at random each run; enough runs reach this one.
+      for (let run = 0; run < 25 && !(await done()); run++) {
+        await reconcilePayPal(env.DB, payPalVault(), from + run);
+      }
+    };
+    const suspended = async () => (await subscription(paypalId))!.status === 'past_due';
+    // Midday, so a run of the first suspension can't reach into the next UTC day.
+    const first = Date.UTC(2027, 3, 5, 12);
+    const state = (at: number) => ({
+      status: 'SUSPENDED',
+      ...(dated ? { status_update_time: new Date(at).toISOString() } : {}),
+    });
+    paypal.states.set(paypalId, state(first));
+    await reconcileUntil(first, suspended);
+    expect(await suspended()).toBe(true);
+
+    paypal.states.delete(paypalId);
+    await deliver(
+      world.channel.id,
+      event('PAYMENT.SALE.COMPLETED', {
+        id: `S-${uid()}`,
+        billing_agreement_id: paypalId,
+        amount: { total: '5.00', currency: 'USD' },
+      }),
+    );
+    expect(await suspended()).toBe(false);
+
+    const second = first + (dated ? 60 * 60_000 : DAY);
+    paypal.states.set(paypalId, state(second));
+    await reconcileUntil(second, suspended);
+    const row = await subscription(paypalId);
+    expect(row).toMatchObject({ status: 'past_due' });
+    expect(row!.grace_until).toBeGreaterThan(second);
   });
 
   it('counts unfinished event claims for operators', async () => {

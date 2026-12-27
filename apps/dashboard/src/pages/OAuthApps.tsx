@@ -27,6 +27,7 @@ import {
 } from '../api/oauth';
 import { useSession } from '../session';
 import { accessOf, allScopesOf, ScopePicker, type AccessMap } from './ScopePicker';
+import { ActionError, formError, useStepUp } from './StepUp';
 
 const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
@@ -54,6 +55,15 @@ function RegisteredApps({ workspaceId }: { workspaceId: string }) {
   const [revoking, setRevoking] = useState<OAuthApp | null>(null);
   const rotate = useRotateOAuthSecret(workspaceId);
   const revoke = useRevokeOAuthApp(workspaceId);
+  // A new secret needs a fresh second-factor check.
+  const { guard, dialog: stepUp } = useStepUp();
+  const replaceSecret = (app: OAuthApp) =>
+    void guard(async () => {
+      const result = await rotate.mutateAsync(app.id);
+      setSecret({ name: app.name, value: result.clientSecret ?? '' });
+    }).catch(() => {
+      // Shown from the mutation's error.
+    });
 
   return (
     <section aria-labelledby="oauth-apps-title" className="card-app overflow-x-auto p-5">
@@ -80,11 +90,9 @@ function RegisteredApps({ workspaceId }: { workspaceId: string }) {
           <ErrorNotice message={apps.error.message} />
         </div>
       )}
-      {rotate.error && (
-        <div className="mt-4">
-          <ErrorNotice title="Secret not replaced" message={rotate.error.message} />
-        </div>
-      )}
+      <div className="mt-4 empty:hidden">
+        <ActionError title="Secret not replaced" error={rotate.error} />
+      </div>
       {apps.data && apps.data.length === 0 && (
         <p className="mt-4 text-[13.5px] text-sub">No apps yet.</p>
       )}
@@ -116,12 +124,7 @@ function RegisteredApps({ workspaceId }: { workspaceId: string }) {
                     variant="ghost"
                     size="sm"
                     loading={rotate.isPending && rotate.variables === app.id}
-                    onClick={() =>
-                      rotate.mutate(app.id, {
-                        onSuccess: (result) =>
-                          setSecret({ name: app.name, value: result.clientSecret ?? '' }),
-                      })
-                    }
+                    onClick={() => replaceSecret(app)}
                   >
                     Replace secret
                   </Button>
@@ -143,6 +146,7 @@ function RegisteredApps({ workspaceId }: { workspaceId: string }) {
           onCreated={(name, value) => setSecret({ name, value })}
         />
       )}
+      {stepUp}
 
       <Dialog
         open={!!secret}
@@ -215,7 +219,10 @@ function AppDialog({
   const [access, setAccess] = useState<AccessMap>(accessOf(app?.scopes ?? []));
   const scopes = allScopesOf(access);
   const mutation = app ? update : create;
-  const error = mutation.error instanceof ApiError ? mutation.error : null;
+  // A new app, and other redirect URIs or scopes, need a fresh second-factor check.
+  const { guard, dialog: stepUp } = useStepUp();
+  const error =
+    mutation.error instanceof ApiError && formError(mutation.error) ? mutation.error : null;
   const uriError =
     error?.details.find((d) => d.path.startsWith('redirectUris'))?.message ?? undefined;
 
@@ -231,95 +238,97 @@ function AppDialog({
       scopes,
       homepageUrl: homepage.trim() || null,
     };
-    if (app) {
-      update.mutate({ id: app.id, ...body }, { onSuccess: onClose });
-    } else {
-      create.mutate(
-        { ...body, clientType },
-        {
-          onSuccess: (result) => {
-            onClose();
-            if (result.clientSecret) onCreated(result.app.name, result.clientSecret);
-          },
-        },
-      );
-    }
+    void guard(async () => {
+      if (app) {
+        await update.mutateAsync({ id: app.id, ...body });
+        onClose();
+      } else {
+        const result = await create.mutateAsync({ ...body, clientType });
+        onClose();
+        if (result.clientSecret) onCreated(result.app.name, result.clientSecret);
+      }
+    }).catch(() => {
+      // Shown from the mutation's error.
+    });
   };
 
   return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={app ? `Edit ${app.name}` : 'Register an OAuth app'}
-      actions={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit" form="oauth-app-form" loading={mutation.isPending}>
-            {app ? 'Save' : 'Register'}
-          </Button>
-        </>
-      }
-    >
-      <form id="oauth-app-form" onSubmit={submit} className="grid gap-4">
-        <TextField
-          label="App name"
-          required
-          maxLength={80}
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          error={error?.field('name')}
-          hint="Shown to admins when the app asks for permission."
-        />
-        <TextField
-          label="Homepage"
-          type="url"
-          value={homepage}
-          onChange={(e) => setHomepage(e.target.value)}
-          error={error?.field('homepageUrl')}
-        />
-        {!app && (
-          <SelectField
-            label="Client type"
-            value={clientType}
-            onChange={(e) => setClientType(e.target.value as 'public' | 'confidential')}
-            options={[
-              { value: 'confidential', label: 'Confidential: runs on a server, has a secret' },
-              { value: 'public', label: 'Public: runs in a browser or on a device, no secret' },
-            ]}
+    <>
+      <Dialog
+        open
+        onClose={onClose}
+        title={app ? `Edit ${app.name}` : 'Register an OAuth app'}
+        actions={
+          <>
+            <Button variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" form="oauth-app-form" loading={mutation.isPending}>
+              {app ? 'Save' : 'Register'}
+            </Button>
+          </>
+        }
+      >
+        <form id="oauth-app-form" onSubmit={submit} className="grid gap-4">
+          <TextField
+            label="App name"
+            required
+            maxLength={80}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            error={error?.field('name')}
+            hint="Shown to admins when the app asks for permission."
           />
-        )}
-        <TextAreaField
-          label="Redirect URIs"
-          required
-          value={uris}
-          onChange={(e) => setUris(e.target.value)}
-          error={uriError ?? error?.field('redirectUris')}
-          hint={`One per line, up to ${OAUTH_MAX_REDIRECT_URIS}. Matched exactly; https only, no wildcards or fragments.`}
-        />
-        <fieldset className="grid gap-1.5">
-          <legend className="mb-1.5 text-[13px] font-semibold">What the app may ask for</legend>
-          <ScopePicker value={access} onChange={setAccess} />
-          <p className="text-[12.5px] text-sub">
-            {scopes.length > 0 ? (
-              <>
-                Request these in your authorization URL:{' '}
-                <code className="font-mono text-[12px] break-words">{scopes.join(' ')}</code>
-              </>
-            ) : (
-              'Nothing yet. Choose what the app needs.'
-            )}
-          </p>
-          {error?.field('scopes') && (
-            <p role="alert" className="text-[12.5px] font-semibold text-danger">
-              {error.field('scopes')}
-            </p>
+          <TextField
+            label="Homepage"
+            type="url"
+            value={homepage}
+            onChange={(e) => setHomepage(e.target.value)}
+            error={error?.field('homepageUrl')}
+          />
+          {!app && (
+            <SelectField
+              label="Client type"
+              value={clientType}
+              onChange={(e) => setClientType(e.target.value as 'public' | 'confidential')}
+              options={[
+                { value: 'confidential', label: 'Confidential: runs on a server, has a secret' },
+                { value: 'public', label: 'Public: runs in a browser or on a device, no secret' },
+              ]}
+            />
           )}
-        </fieldset>
-        {error && !error.details.length && <ErrorNotice message={error.message} />}
-      </form>
-    </Dialog>
+          <TextAreaField
+            label="Redirect URIs"
+            required
+            value={uris}
+            onChange={(e) => setUris(e.target.value)}
+            error={uriError ?? error?.field('redirectUris')}
+            hint={`One per line, up to ${OAUTH_MAX_REDIRECT_URIS}. Matched exactly; https only, no wildcards or fragments.`}
+          />
+          <fieldset className="grid gap-1.5">
+            <legend className="mb-1.5 text-[13px] font-semibold">What the app may ask for</legend>
+            <ScopePicker value={access} onChange={setAccess} />
+            <p className="text-[12.5px] text-sub">
+              {scopes.length > 0 ? (
+                <>
+                  Request these in your authorization URL:{' '}
+                  <code className="font-mono text-[12px] break-words">{scopes.join(' ')}</code>
+                </>
+              ) : (
+                'Nothing yet. Choose what the app needs.'
+              )}
+            </p>
+            {error?.field('scopes') && (
+              <p role="alert" className="text-[12.5px] font-semibold text-danger">
+                {error.field('scopes')}
+              </p>
+            )}
+          </fieldset>
+          <ActionError form error={error} />
+        </form>
+      </Dialog>
+      {stepUp}
+    </>
   );
 }
 

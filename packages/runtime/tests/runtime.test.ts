@@ -5,6 +5,7 @@ import {
   ApiError,
   BaseEnvSchema,
   EnvError,
+  callerNetwork,
   defineEnv,
   localRequest,
   redact,
@@ -193,5 +194,27 @@ describe('localRequest', () => {
     ]) {
       expect(localRequest(url), url).toBe(false);
     }
+  });
+});
+
+describe('callerNetwork', () => {
+  it.each([
+    ['203.0.113.7', '203.0.113.7'],
+    ['unknown', 'unknown'],
+    ['2001:db8:1:2:3:4:5:6', '2001:db8:1:2::/64'],
+    ['2001:0DB8:0001:0002::1', '2001:db8:1:2::/64'],
+    ['2001:db8::1', '2001:db8:0:0::/64'],
+    ['2001:db8:1:2:3::', '2001:db8:1:2::/64'],
+    ['::1', '0:0:0:0::/64'],
+    // An IPv4 address written as IPv6 is that address, not one network for all of them.
+    ['::ffff:203.0.113.7', '203.0.113.7'],
+    ['::FFFF:cb00:7107', '203.0.113.7'],
+    ['0:0:0:0:0:ffff:203.0.113.7', '203.0.113.7'],
+    // An address inside a network isn't mistaken for a mapped one.
+    ['64:ff9b::203.0.113.7', '64:ff9b:0:0::/64'],
+    ['1:2:3', '1:2:3'],
+    ['2001:db8::xyz', '2001:db8::xyz'],
+  ])('%s counts as %s', (ip, network) => {
+    expect(callerNetwork(ip)).toBe(network);
   });
 });

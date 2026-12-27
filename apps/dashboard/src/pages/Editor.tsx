@@ -68,6 +68,7 @@ import {
 import { useCurrentChannel } from '../channel';
 import { CopilotPanel } from '../editor/CopilotPanel';
 import { CodeTools, useCodeEmbeds } from '../editor/codeEmbeds';
+import { closeSaves, savesClosed } from '../editor/closingSaves';
 import { coverCompareLine, coverPayload, inboxFirstLine } from '../editor/coverImage';
 import { diffLines, documentLines } from '../editor/diff';
 import {
@@ -123,23 +124,75 @@ const PREVIEW_MAX = 200;
 
 type IconComponent = ComponentType<{ size?: number; className?: string }>;
 
-export function EditorPage({ dispatchId, flowId }: { dispatchId: string; flowId?: string }) {
-  const dispatch = useQuery(dispatchQuery(dispatchId));
+interface EditorPageProps {
+  dispatchId: string;
+  flowId?: string;
+}
+
+/**
+ * Opens a post in the editor, always from a copy read for this visit. One kept from an earlier
+ * visit can be older than what was saved since, here or elsewhere, and the first autosave would
+ * write it back.
+ */
+export function EditorPage(props: EditorPageProps) {
+  // The route keeps this component when only the post changes; each post opens on its own.
+  return <WaitForSaves key={props.dispatchId} {...props} />;
+}
+
+/** An editor of this post that has just closed may still be saving: read the post after that. */
+function WaitForSaves(props: EditorPageProps) {
+  const { dispatchId } = props;
+  const client = useQueryClient();
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let left = false;
+    void savesClosed(dispatchId)
+      // A read that began before that save would bring the text from before it.
+      .then(() => client.cancelQueries({ queryKey: sendKeys.dispatch(dispatchId), exact: true }))
+      .then(() => {
+        if (!left) setReady(true);
+      });
+    return () => {
+      left = true;
+    };
+  }, [client, dispatchId]);
+  if (!ready) return <LoadingRows label="Loading the post" rows={6} />;
+  return <OpenPost {...props} />;
+}
+
+function OpenPost({ dispatchId, flowId }: EditorPageProps) {
+  const dispatch = useQuery({ ...dispatchQuery(dispatchId), refetchOnMount: 'always' });
+  // They say whether this person may write (see DispatchEditor).
+  const channels = useCurrentChannel();
   // Bumped when the document is replaced on the server (a restored revision).
   const [generation, setGeneration] = useState(0);
-  if (dispatch.isPending) return <LoadingRows label="Loading the post" rows={6} />;
-  if (dispatch.error) {
+  // Decided once: a later refetch, or one that fails, never takes the open editor away.
+  const [opened, setOpened] = useState(false);
+  if (!opened && dispatch.isSuccess && dispatch.isFetchedAfterMount) setOpened(true);
+  if (!opened && dispatch.isError) {
     return (
       <ErrorNotice
         title="This post isn’t available"
         message={dispatch.error.message}
         action={
-          <Link to="/dispatches" className="btn-ghost">
-            Back to posts
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="ghost"
+              loading={dispatch.isFetching}
+              onClick={() => void dispatch.refetch()}
+            >
+              Try again
+            </Button>
+            <Link to="/dispatches" className="btn-ghost">
+              Back to posts
+            </Link>
+          </div>
         }
       />
     );
+  }
+  if (!opened || !dispatch.data || channels.isPending) {
+    return <LoadingRows label="Loading the post" rows={6} />;
   }
   // Re-mount only when the post changes identity or leaves the editable states, never on
   // our own saves, so the cursor stays put.
@@ -218,11 +271,16 @@ function DispatchEditor({
 }) {
   const id = initial.id;
   const live = useQuery(dispatchQuery(id)).data ?? initial;
-  const channel = useQuery(channelQuery(initial.channelId));
+  const { channels, remember } = useCurrentChannel();
+  // The role is known from the list at once. An editor that is on screen but not yet editable
+  // would drop what is typed into it.
+  const channel = useQuery({
+    ...channelQuery(initial.channelId),
+    placeholderData: () => channels.find((c) => c.id === initial.channelId),
+  });
   const role = channel.data?.role ?? 'viewer';
   const canWrite = role !== 'viewer' && EDITABLE.has(live.status);
   const canSend = ['editor', 'admin', 'owner'].includes(role);
-  const { remember } = useCurrentChannel();
 
   const [subject, setSubject] = useState(initial.subject);
   const [preheader, setPreheader] = useState(initial.preheader);
@@ -387,7 +445,7 @@ function DispatchEditor({
     window.addEventListener('pagehide', pageHide);
     return () => {
       readPost();
-      saves.close(() => {
+      closeSaves(id, saves, () => {
         window.removeEventListener('beforeunload', beforeUnload);
         window.removeEventListener('pagehide', pageHide);
       });
@@ -869,9 +927,13 @@ function MoreOptions({
   const remove = useDeleteDispatch(dispatch.id);
   const navigate = useNavigate();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [open, setOpen] = useState(false);
   const editable = EDITABLE.has(dispatch.status);
   return (
-    <details className="group mt-[18px] border-t border-line-control">
+    <details
+      className="group mt-[18px] border-t border-line-control"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary className="flex cursor-pointer list-none items-center justify-between rounded-[6px] px-1.5 pt-3.5 pb-1.5 font-[650] [&::-webkit-details-marker]:hidden">
         More options
         <Icon.ChevronDown className="text-sub transition-transform group-open:rotate-180" />
@@ -912,6 +974,7 @@ function MoreOptions({
           {canSend && <ArchivePanel dispatch={dispatch} />}
           {smartBlocksOn && <SmartBlocksPanel editor={editor} onPreview={onPreviewAsMember} />}
           <Revisions
+            shown={open}
             dispatch={dispatch}
             canWrite={canWrite}
             flush={flush}
@@ -2598,18 +2661,21 @@ function BlockDialog({
 // ---- History --------------------------------------------------------------------------------
 
 function Revisions({
+  shown,
   dispatch,
   canWrite,
   flush,
   onReplaced,
 }: {
+  /** More options is open. While it is closed, the autosave doesn't read the history each time. */
+  shown: boolean;
   dispatch: Dispatch;
   canWrite: boolean;
   flush: () => Promise<unknown>;
   onReplaced: () => void;
 }) {
   const client = useQueryClient();
-  const revisions = useQuery(revisionsQuery(dispatch.id));
+  const revisions = useQuery({ ...revisionsQuery(dispatch.id), enabled: shown });
   const name = useNameRevision(dispatch.id);
   const restore = useRestoreRevision(dispatch.id);
   const [label, setLabel] = useState('');

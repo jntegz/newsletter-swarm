@@ -278,7 +278,6 @@ describe('Template Library', () => {
     )
       .bind(siblingId)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${siblingId}`);
     expect(
       (await call('GET', `/api/v1/templates/${design.id}`, { cookie: viewer.cookie })).status,
     ).toBe(404);

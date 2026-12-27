@@ -73,8 +73,8 @@ import { createLogger } from '@swarm/runtime';
 import type { Hono } from 'hono';
 import {
   audienceDeps,
+  callerKey,
   channelFlag,
-  clientIp,
   env,
   later,
   refreshCirclesOf,
@@ -89,7 +89,8 @@ import {
   memberStripeFetch,
 } from '../vault';
 import { originOf } from '../env';
-import { hashKey, newChallenge, rateLimit, readChallenge, verifyTurnstile } from '../guard';
+import { CHALLENGE_FAILED, challengeForms, challengePassed } from '../challenge';
+import { hashKey, rateLimit } from '../guard';
 import { brokenLink, h, maskEmail, page, slowDown } from '../pages';
 import { PRIVACY_NOTICES, privacyAction, privacyHtml } from './privacy';
 
@@ -568,21 +569,16 @@ const LINK_CHALLENGE = 'member-link';
 
 /** Asks for an address, with the same checks as a sign-up form: Turnstile, or a question. */
 async function linkRequestPage(c: AppContext, hidden: string, failed = false): Promise<Response> {
-  const e = env(c);
-  const challenge = await newChallenge(e, LINK_CHALLENGE, null, null);
-  const fields = `${hidden}<label>Email<input type="email" name="email" required autocomplete="email"></label>
-<div class="hp" aria-hidden="true"><label>Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>`;
+  const forms = await challengeForms(c, LINK_CHALLENGE, {
+    action: '/m',
+    fields: `${hidden}<label>Email<input type="email" name="email" required autocomplete="email"></label>
+<div class="hp" aria-hidden="true"><label>Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>`,
+    button: 'Email me a link',
+  });
   return page(
     'Subscriber settings',
-    `<h1>Subscriber settings</h1>${failed ? '<p class="error">We could not check that you are a person. Try again.</p>' : ''}<p>Enter your email and we will send you a link to manage your subscription.</p>
-<noscript><style>#with-script{display:none}</style></noscript>
-<form id="with-script" method="post" action="/m">${fields}
-<div class="cf-turnstile" data-sitekey="${h(e.TURNSTILE_SITE_KEY)}" data-action="subscribe" data-cdata="${LINK_CHALLENGE}"></div>
-<button type="submit">Email me a link</button></form>
-<noscript><form method="post" action="/m">${fields}
-<input type="hidden" name="_challenge" value="${h(challenge.token)}">
-<label>${h(challenge.question)} Answer in digits.<input type="text" name="answer" inputmode="numeric" autocomplete="off" required maxlength="4"></label>
-<button type="submit">Email me a link</button></form></noscript>`,
+    `<h1>Subscriber settings</h1>${failed ? `<p class="error">${CHALLENGE_FAILED}</p>` : ''}<p>Enter your email and we will send you a link to manage your subscription.</p>
+${forms}`,
     { status: failed ? 403 : 200, turnstile: true },
   );
 }
@@ -613,12 +609,7 @@ export function memberRoutes(app: Hono<AppEnv>): void {
       channel && idPattern('channel').test(channel)
         ? `<input type="hidden" name="channel" value="${channel}">`
         : '';
-    const wait = await rateLimit(e, [
-      [clientIp(c), 'linkIp'],
-      ...(parsed.success
-        ? [[await hashKey(parsed.data), 'linkEmail'] as [string, 'linkEmail']]
-        : []),
-    ]);
+    const wait = await rateLimit(e, [[callerKey(c), 'linkIp']]);
     if (wait) return slowDown(wait);
     if (!parsed.success) {
       return page(
@@ -636,18 +627,10 @@ export function memberRoutes(app: Hono<AppEnv>): void {
       );
     // A filled honeypot gets the ordinary answer and nothing else.
     if (str(body.website)?.trim()) return sent();
-    const challenge = str(body._challenge);
-    const read = challenge ? await readChallenge(e, LINK_CHALLENGE, challenge) : null;
-    const answer = str(body.answer);
-    const passed =
-      (await read?.solved(answer ?? null)) ||
-      (await verifyTurnstile(
-        e,
-        str(body['cf-turnstile-response']),
-        c.req.header('cf-connecting-ip'),
-        LINK_CHALLENGE,
-      ));
-    if (!passed) return linkRequestPage(c, hidden, true);
+    if (!(await challengePassed(c, LINK_CHALLENGE, body))) return linkRequestPage(c, hidden, true);
+    // The limit of someone else's address, so only a passed check counts against it.
+    const again = await rateLimit(e, [[await hashKey(parsed.data), 'linkEmail']]);
+    if (again) return slowDown(again);
     const channelId = channel && idPattern('channel').test(channel) ? channel : null;
     // The vault mints the links from the address itself (rate-limited there per address).
     later(
@@ -705,7 +688,7 @@ export function memberRoutes(app: Hono<AppEnv>): void {
     const session = await readMemberSession(linksFor(e), token);
     if (!session || !sameOrigin(c)) return expiredOrBroken();
     const { memberId } = session;
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const view = await loadMemberCenter(e.DB, await memberCenterFields(e, token), memberId);
     if (!view || !ownChannel(view, session)) return brokenLink();

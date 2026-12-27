@@ -23,6 +23,7 @@ import { EmailSchema } from '@swarm/domain';
 import { first, run, sha256Hex } from '@swarm/db';
 import { READER_MEMBER_STATUSES, composeMessage, mailAdapter, readerClassFor } from '@swarm/engine';
 import type { OutgoingMail } from '@swarm/mail';
+import { callerNetwork } from '@swarm/runtime';
 import { signToken, verifyToken } from '@swarm/tokens';
 import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -52,7 +53,8 @@ const linkCookie = (c: SiteContext) =>
 
 export const reader = new Hono<SiteBindings>();
 
-const clientIp = (c: SiteContext) => c.req.header('cf-connecting-ip') ?? 'unknown';
+/** The caller as the rate limits count them: an IPv6 /64 is one client. */
+const caller = (c: SiteContext) => callerNetwork(c.req.header('cf-connecting-ip') ?? 'unknown');
 
 /**
  * Form posts must come from this site: refuse cross-site posts (CSRF, login forcing). A post must
@@ -75,7 +77,7 @@ async function underIpLimit(c: SiteContext): Promise<boolean> {
     // The binding is declared in every environment; without it, fail closed outside development.
     return c.get('env').ENVIRONMENT === 'development' || c.get('env').ENVIRONMENT === 'test';
   }
-  const { success } = await limiter.limit({ key: `reader-signin:${clientIp(c)}` });
+  const { success } = await limiter.limit({ key: `reader-signin:${caller(c)}` });
   return success;
 }
 

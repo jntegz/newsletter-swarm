@@ -20,7 +20,7 @@ import {
   all,
   canonicalJson,
   first,
-  isUniqueViolation,
+  appendToChain,
   recordedBroken,
   run,
   sha256Hex,
@@ -522,7 +522,7 @@ function actionHash(prevHash: string, row: Omit<ActionRow, 'prev_hash' | 'hash'>
  */
 export async function appendAgentAction(db: D1Database, input: AgentActionInput): Promise<string> {
   const id = input.id ?? newId('agentAction');
-  for (let attempt = 0; attempt < 5; attempt++) {
+  return appendToChain('agent log', async () => {
     const last = await first<{ seq: number; hash: string }>(
       db,
       'SELECT seq, hash FROM agent_actions WHERE workspace_id = ?1 ORDER BY seq DESC LIMIT 1',
@@ -558,39 +558,34 @@ export async function appendAgentAction(db: D1Database, input: AgentActionInput)
       created_at: input.createdAt ?? Date.now(),
     };
     const hash = await actionHash(start.hash, row);
-    try {
-      await run(
-        db,
-        `INSERT INTO agent_actions (${ACTION_COLUMNS})
+    await run(
+      db,
+      `INSERT INTO agent_actions (${ACTION_COLUMNS})
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)`,
-        row.id,
-        row.workspace_id,
-        row.seq,
-        row.source,
-        row.principal_kind,
-        row.principal_id,
-        row.client_name,
-        row.client_version,
-        row.tool,
-        row.channel_id,
-        row.risk,
-        row.arguments_json,
-        row.outcome,
-        row.status_code,
-        row.error_code,
-        row.latency_ms,
-        row.approval_id,
-        row.created_at,
-        start.hash,
-        hash,
-        row.copilot_request_id,
-      );
-      return id;
-    } catch (error) {
-      if (!isUniqueViolation(error)) throw error;
-    }
-  }
-  throw new Error('could not append agent action after 5 attempts');
+      row.id,
+      row.workspace_id,
+      row.seq,
+      row.source,
+      row.principal_kind,
+      row.principal_id,
+      row.client_name,
+      row.client_version,
+      row.tool,
+      row.channel_id,
+      row.risk,
+      row.arguments_json,
+      row.outcome,
+      row.status_code,
+      row.error_code,
+      row.latency_ms,
+      row.approval_id,
+      row.created_at,
+      start.hash,
+      hash,
+      row.copilot_request_id,
+    );
+    return id;
+  });
 }
 
 export interface AgentLogVerification {

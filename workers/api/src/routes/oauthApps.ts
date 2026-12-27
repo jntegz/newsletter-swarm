@@ -24,13 +24,22 @@ import { ApiError } from '@swarm/runtime';
 import { teammateEmailSql } from '@swarm/engine';
 import { isLocal } from '../env';
 import { requireWorkspace } from '../lib/access';
-import { createRouter, env, type AppContext } from '../lib/context';
+import { createRouter, env, type AppContext, type AuthContext } from '../lib/context';
+import { loadFactors, requireFreshFactor } from '../lib/mfa';
 import { errors, idParam, jsonBody, noContent, ok } from '../lib/openapi';
 import { audit } from '../lib/site';
 import { NO_STORE } from '../v2/idempotency';
 import { base62, effectiveScopes, revokeGrant, revokeGrantStatements } from '../v2/oauth';
 
 export const oauthApps = createRouter();
+
+/** Where an app sends people and what it may ask for reach every workspace that uses it. */
+async function requireAppStepUp(c: AppContext, auth: AuthContext): Promise<void> {
+  requireFreshFactor(auth, await loadFactors(env(c), auth.operatorId));
+}
+
+const STEP_UP =
+  'a second factor of your own proved in the last 10 minutes (403 `secondFactor: step_up_required`, or `factor_required` without one)';
 
 const workspaceParam = idParam('workspaceId', idPattern('workspace'));
 const appParams = workspaceParam.extend({
@@ -141,8 +150,7 @@ oauthApps.openapi(
     path: '/api/v1/workspaces/{workspaceId}/oauth-apps',
     tags: ['OAuth apps'],
     summary: 'Register an OAuth app',
-    description:
-      'A confidential app gets a client secret, shown once in this response; a public app (a browser or mobile app) has none and relies on PKCE alone. Limited per plan.',
+    description: `A confidential app gets a client secret, shown once in this response; a public app (a browser or mobile app) has none and relies on PKCE alone. Limited per plan. Needs ${STEP_UP}.`,
     request: { params: workspaceParam, body: jsonBody(CreateOAuthAppSchema) },
     responses: {
       201: ok(OAuthAppWithSecretSchema, 'Registered'),
@@ -153,6 +161,7 @@ oauthApps.openapi(
     const { workspaceId } = c.req.valid('param');
     const input = c.req.valid('json');
     const access = await requireWorkspace(c, workspaceId, 'admin');
+    await requireAppStepUp(c, access.auth);
     checkRedirectUris(c, input.redirectUris);
     checkHomepage(c, input.homepageUrl);
     const db = env(c).DB;
@@ -211,8 +220,7 @@ oauthApps.openapi(
     path: '/api/v1/workspaces/{workspaceId}/oauth-apps/{appId}',
     tags: ['OAuth apps'],
     summary: 'Change an OAuth app',
-    description:
-      'Fewer scopes apply at once to every token already issued. More scopes reach existing grants only after the app asks again. A new name, redirect URI or homepage, or more scopes, return the app’s App Directory listing to draft.',
+    description: `Fewer scopes apply at once to every token already issued. More scopes reach existing grants only after the app asks again. A new name, redirect URI or homepage, or more scopes, return the app’s App Directory listing to draft. Changing redirect URIs or scopes needs ${STEP_UP}.`,
     request: { params: appParams, body: jsonBody(UpdateOAuthAppSchema) },
     responses: {
       200: ok(OAuthAppSchema, 'Changed'),
@@ -234,6 +242,9 @@ oauthApps.openapi(
       scopes: input.scopes ? JSON.stringify(input.scopes) : row.scopes_json,
       homepageUrl: input.homepageUrl === undefined ? row.homepage_url : input.homepageUrl,
     };
+    if (next.redirectUris !== row.redirect_uris_json || next.scopes !== row.scopes_json) {
+      await requireAppStepUp(c, access.auth);
+    }
     // The consent page's Verified pill vouches for what staff reviewed (docs/app-directory.md):
     // a new name, redirect URI or homepage, or a wider scope, sends the listing back to draft.
     const current = new Set(JSON.parse(row.scopes_json) as string[]);
@@ -277,8 +288,7 @@ oauthApps.openapi(
     path: '/api/v1/workspaces/{workspaceId}/oauth-apps/{appId}/rotate-secret',
     tags: ['OAuth apps'],
     summary: 'Replace a confidential app’s client secret',
-    description:
-      'The new secret is shown once. The old one stops working immediately; tokens already issued keep working.',
+    description: `The new secret is shown once. The old one stops working immediately; tokens already issued keep working. Needs ${STEP_UP}.`,
     request: { params: appParams },
     responses: {
       200: ok(OAuthAppWithSecretSchema, 'Rotated'),
@@ -288,6 +298,7 @@ oauthApps.openapi(
   async (c) => {
     const { workspaceId, appId } = c.req.valid('param');
     const access = await requireWorkspace(c, workspaceId, 'admin');
+    await requireAppStepUp(c, access.auth);
     const row = await loadApp(c, workspaceId, appId);
     if (!row.client_secret_hash) {
       throw new ApiError('conflict', 'A public app has no client secret.');

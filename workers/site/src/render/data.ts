@@ -11,7 +11,7 @@ import {
 } from '@swarm/domain';
 import { all, first } from '@swarm/db';
 import { formStamp, linksFor, loadSnippets, siteCodeOnPlatform } from '@swarm/engine';
-import { D1FlagStore, FlagService, type FlagValues } from '@swarm/flags';
+import { cachedFlags, type FlagValues } from '@swarm/flags';
 import { expandSnippets, mayUseSnippets, snippetIdsOf, type WebMedia } from '@swarm/mail';
 import { z } from 'zod';
 import type { SiteChannel, SiteContext } from '../context';
@@ -125,6 +125,30 @@ export async function documentWithSnippets(
 }
 
 const PAGE_SIZE = 20;
+/** No list goes further than this, so a script counting page numbers up is answered for free. */
+const MAX_PAGE = 500;
+
+/**
+ * "Top": site page views (first-party rollups) plus human email opens of each Dispatch's
+ * Broadcasts, both added up once for the whole Channel. The rollup's key starts with the day, so
+ * asking it for one path at a time reads every row of the Channel again for every Dispatch.
+ * Nothing is added up for a page past the end (?5 is the offset): the CROSS JOIN keeps `page` the
+ * outer loop, so without its one row the rollup isn't read.
+ */
+const SCORES = `WITH page AS MATERIALIZED (
+    SELECT 1 WHERE ?5 = 0 OR ?5 < (SELECT COUNT(*) FROM dispatches
+                                    WHERE channel_id = ?1 AND web_published_at IS NOT NULL)),
+  viewed AS MATERIALIZED (
+    SELECT v.path, SUM(v.views) AS n FROM page CROSS JOIN site_page_views_daily v
+     WHERE v.channel_id = ?1 AND v.path >= '/p/' AND v.path < '/p0'
+     GROUP BY v.path),
+  opened AS MATERIALIZED (
+    SELECT b.dispatch_id, COUNT(*) AS n
+      FROM page CROSS JOIN broadcasts b JOIN opens o ON o.broadcast_id = b.id
+     WHERE b.channel_id = ?1 AND o.classification = 'human'
+     GROUP BY b.dispatch_id)`;
+const SCORE = `COALESCE((SELECT n FROM viewed WHERE path = '/p/' || s.slug), 0)
+         + COALESCE((SELECT n FROM opened WHERE dispatch_id = d.id), 0)`;
 
 /** One page of the Channel's Dispatches, newest first; `hasMore` when another page follows. */
 export async function listDispatches(
@@ -141,34 +165,28 @@ export async function listDispatches(
   } = {},
 ): Promise<{ items: SiteDispatch[]; hasMore: boolean }> {
   const size = options.pageSize ?? PAGE_SIZE;
-  const offset = Math.max(0, (options.page ?? 1) - 1) * size;
-  // "Top": site page views (first-party rollups) plus human email opens of its Broadcasts. With no
-  // engagement yet every score is 0 and the order falls back to newest first.
-  const score =
-    options.sort === 'top'
-      ? `(SELECT COALESCE(SUM(v.views), 0) FROM site_page_views_daily v
-           WHERE v.channel_id = d.channel_id AND v.path = '/p/' || s.slug)
-         + (SELECT COUNT(*) FROM opens o JOIN broadcasts b ON b.id = o.broadcast_id
-             WHERE b.dispatch_id = d.id AND o.classification = 'human') DESC, `
-      : '';
+  const page = Math.max(1, options.page ?? 1);
+  if (page > MAX_PAGE) return { items: [], hasMore: false };
+  // With no engagement yet every score is 0 and the order falls back to newest first.
+  const top = options.sort === 'top';
   const rows = await all<DispatchRow>(
     env.DB,
-    `SELECT ${DISPATCH_COLUMNS} ${ON_SITE}
+    `${top ? SCORES : ''} SELECT ${DISPATCH_COLUMNS} ${ON_SITE}
        AND (?2 IS NULL OR d.section_id = ?2)
        AND d.id NOT IN (SELECT value FROM json_each(?3))
        AND (?6 IS NULL OR d.created_by = ?6)
-     ORDER BY ${score}d.web_published_at DESC, d.id DESC
+     ORDER BY ${top ? `${SCORE} DESC, ` : ''}d.web_published_at DESC, d.id DESC
      LIMIT ?4 OFFSET ?5`,
     channelId,
     options.sectionId ?? null,
     JSON.stringify(options.exclude ?? []),
     size + 1,
-    offset,
+    (page - 1) * size,
     options.authorId ?? null,
   );
   return {
     items: await withSnippets(env, channelId, rows.slice(0, size).map(toDispatch)),
-    hasMore: rows.length > size,
+    hasMore: rows.length > size && page < MAX_PAGE,
   };
 }
 
@@ -343,41 +361,47 @@ interface SitePage {
   slug: string;
   title: string;
   contentJson: string;
-  inNav: boolean;
   /** Set on a landing page: the form it shows. */
   landingFormId: string | null;
+}
+
+/** A published custom page by its address. */
+export async function publishedPage(
+  env: SiteEnv,
+  channelId: string,
+  slug: string,
+): Promise<SitePage | null> {
+  return first<SitePage>(
+    env.DB,
+    `SELECT slug, title, content_json AS contentJson, landing_form_id AS landingFormId
+       FROM site_pages WHERE channel_id = ?1 AND slug = ?2 AND status = 'published'`,
+    channelId,
+    slug,
+  );
+}
+
+interface PageLink {
+  slug: string;
+  title: string;
   updatedAt: number;
 }
 
-/** Published custom pages (all of them, or one by slug). */
-export async function publishedPages(
+/**
+ * Addresses and titles of the published custom pages, in the publisher's order: those in the menu,
+ * which every page of the site shows, or all of them (sitemaps). Never their text.
+ */
+export async function pageLinks(
   env: SiteEnv,
   channelId: string,
-  slug?: string,
-): Promise<SitePage[]> {
-  const rows = await all<{
-    slug: string;
-    title: string;
-    content_json: string;
-    in_nav: number;
-    landing_form_id: string | null;
-    updated_at: number;
-  }>(
+  which: 'menu' | 'all',
+): Promise<PageLink[]> {
+  return all<PageLink>(
     env.DB,
-    `SELECT slug, title, content_json, in_nav, landing_form_id, updated_at FROM site_pages
-      WHERE channel_id = ?1 AND status = 'published' AND (?2 IS NULL OR slug = ?2)
+    `SELECT slug, title, updated_at AS updatedAt FROM site_pages
+      WHERE channel_id = ?1 AND status = 'published' ${which === 'menu' ? 'AND in_nav = 1' : ''}
       ORDER BY position, title LIMIT 500`,
     channelId,
-    slug ?? null,
   );
-  return rows.map((r) => ({
-    slug: r.slug,
-    title: r.title,
-    contentJson: r.content_json,
-    inNav: r.in_nav === 1,
-    landingFormId: r.landing_form_id,
-    updatedAt: r.updated_at,
-  }));
 }
 
 /** Public media of the Channel's workspace, by id, as the web renderer wants it. */
@@ -476,10 +500,11 @@ export interface SiteForm {
  * (Link Hub's chosen form).
  */
 export async function siteForm(
-  env: SiteEnv,
-  channel: SiteChannel,
+  c: SiteContext,
   formId: string | null = null,
 ): Promise<SiteForm | null> {
+  const env = c.get('env');
+  const channel = c.get('channel');
   const rows = await all<{ id: string; version: number; published_config_json: string }>(
     env.DB,
     `SELECT id, version, published_config_json FROM capture_forms
@@ -507,10 +532,7 @@ export async function siteForm(
       const join =
         channel.settings.signupPath !== 'email' &&
         config.success.type === 'message' &&
-        (await new FlagService(new D1FlagStore(env.DB)).enabled('signup_paths', {
-          workspaceId: channel.workspaceId,
-          channelId: channel.id,
-        }));
+        (await siteFlags(c)).signup_paths;
       const stamp = await formStamp(linksFor(env), row.id, row.version);
       return { id: row.id, version: row.version, config, join, stamp };
     }
@@ -581,7 +603,7 @@ export function siteFlags(c: SiteContext): Promise<FlagValues> {
   if (!values) {
     const env = c.get('env');
     const channel = c.get('channel');
-    values = new FlagService(new D1FlagStore(env.DB, env.CACHE)).all({
+    values = cachedFlags(env).all({
       workspaceId: channel.workspaceId,
       channelId: channel.id,
     });
@@ -661,24 +683,36 @@ export async function seriesPlace(
   total: number;
   next: { slug: string; subject: string } | null;
 } | null> {
-  const series = await first<SiteSeries>(
+  // Its Series (a Dispatch is in one at most) and that Series' parts on the site, titles only.
+  const parts = await all<{
+    name: string;
+    seriesSlug: string;
+    id: string;
+    slug: string;
+    subject: string;
+  }>(
     env.DB,
-    `SELECT se.id, se.name, se.slug, se.description, se.updated_at AS updatedAt
-       FROM series_dispatches sd JOIN series se ON se.id = sd.series_id
-      WHERE sd.dispatch_id = ?2 AND se.channel_id = ?1 AND se.deleted_at IS NULL`,
+    `SELECT se.name, se.slug AS seriesSlug, d.id, s.slug, d.subject
+       FROM series_dispatches mine
+       JOIN series se ON se.id = mine.series_id
+       JOIN series_dispatches sd ON sd.series_id = se.id
+       JOIN dispatches d ON d.id = sd.dispatch_id
+       JOIN dispatch_slugs s ON s.dispatch_id = d.id AND s.channel_id = d.channel_id AND s.is_current = 1
+      WHERE mine.dispatch_id = ?2 AND se.channel_id = ?1 AND se.deleted_at IS NULL
+        AND d.channel_id = ?1 AND d.web_published_at IS NOT NULL AND d.web_visibility <> 'hidden'
+      ORDER BY sd.position`,
     channelId,
     dispatchId,
   );
-  if (!series) return null;
-  const items = await seriesDispatches(env, channelId, series.id);
-  const index = items.findIndex((d) => d.id === dispatchId);
-  if (index < 0) return null;
-  const next = items[index + 1];
+  const index = parts.findIndex((part) => part.id === dispatchId);
+  const here = parts[index];
+  if (!here) return null;
+  const next = parts[index + 1];
   return {
-    name: series.name,
-    slug: series.slug,
+    name: here.name,
+    slug: here.seriesSlug,
     part: index + 1,
-    total: items.length,
+    total: parts.length,
     next: next ? { slug: next.slug, subject: next.subject } : null,
   };
 }

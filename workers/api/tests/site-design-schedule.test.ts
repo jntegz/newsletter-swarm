@@ -34,7 +34,6 @@ async function enableFlag(workspaceId: string, channelId: string) {
   )
     .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
 }
 
 const base = (channelId: string) => `/api/v1/channels/${channelId}/site/design`;

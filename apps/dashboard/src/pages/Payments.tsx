@@ -34,6 +34,7 @@ import {
 } from '../api/money';
 import { ReadOnlyNote, SaveRow } from '../site/controls';
 import { Section, WithChannel, formatDateTime } from './common';
+import { ActionError, useStepUp } from './StepUp';
 
 const RANK: Record<SeatRole, number> = { viewer: 0, author: 1, editor: 2, admin: 3, owner: 4 };
 
@@ -106,9 +107,14 @@ function PaymentsForChannel({
       ? CONNECT_ERRORS[notice.error as ConnectCallbackError]
       : null;
 
+  // Where a publication's money goes needs a fresh second-factor check, here and below.
+  const { guard, dialog: stepUp } = useStepUp();
   const start = () =>
-    connect.mutate(undefined, {
-      onSuccess: ({ url }) => window.location.assign(url),
+    void guard(async () => {
+      const { url } = await connect.mutateAsync();
+      window.location.assign(url);
+    }).catch(() => {
+      // Shown from the mutation's error.
     });
 
   return (
@@ -171,9 +177,10 @@ function PaymentsForChannel({
                 message="Stripe is not configured here, so an account can't be connected."
               />
             ) : (
-              connect.error && <ErrorNotice message={connect.error.message} />
+              <ActionError error={connect.error} />
             )}
           </div>
+          {stepUp}
         </Section>
       )}
 
@@ -193,6 +200,7 @@ function PayPalSection({ channel }: { channel: Channel }) {
   const [clientId, setClientId] = useState('');
   const [secret, setSecret] = useState('');
   const isOwner = channel.role === 'owner';
+  const { guard, dialog: stepUp } = useStepUp();
   const error = connect.error instanceof ApiError ? connect.error : null;
   if (!status.data) return null;
   if (!status.data.connected && !status.data.available) return null;
@@ -223,13 +231,17 @@ function PayPalSection({ channel }: { channel: Channel }) {
                 variant="ghost"
                 size="sm"
                 loading={disconnect.isPending}
-                onClick={() => disconnect.mutate(undefined)}
+                onClick={() =>
+                  void guard(() => disconnect.mutateAsync(undefined)).catch(() => {
+                    // Shown from the mutation's error.
+                  })
+                }
               >
                 Disconnect PayPal
               </Button>
             </div>
           )}
-          {disconnect.error && <ErrorNotice message={disconnect.error.message} />}
+          <ActionError error={disconnect.error} />
         </div>
       ) : isOwner ? (
         <form
@@ -237,10 +249,16 @@ function PayPalSection({ channel }: { channel: Channel }) {
           aria-label="Connect PayPal"
           onSubmit={(event) => {
             event.preventDefault();
-            connect.mutate(
-              { mode, clientId: clientId.trim(), secret: secret.trim() },
-              { onSuccess: () => setSecret('') },
-            );
+            void guard(async () => {
+              await connect.mutateAsync({
+                mode,
+                clientId: clientId.trim(),
+                secret: secret.trim(),
+              });
+              setSecret('');
+            }).catch(() => {
+              // Shown from the mutation's error.
+            });
           }}
         >
           <p className="text-[13.5px] leading-[1.5]">
@@ -275,7 +293,7 @@ function PayPalSection({ channel }: { channel: Channel }) {
             error={error?.field('secret')}
             hint="It’s stored encrypted and never shown again."
           />
-          {error && !error.details.length && <ErrorNotice message={error.message} />}
+          <ActionError form error={connect.error} />
           <div>
             <Button type="submit" loading={connect.isPending}>
               Connect PayPal
@@ -285,6 +303,7 @@ function PayPalSection({ channel }: { channel: Channel }) {
       ) : (
         <ReadOnlyNote>An owner of this publication connects PayPal.</ReadOnlyNote>
       )}
+      {stepUp}
     </Section>
   );
 }
@@ -300,6 +319,7 @@ function StripeKeyForm({ channel }: { channel: Channel }) {
   const connect = useConnectStripeKey(channel.id);
   const [apiKey, setApiKey] = useState('');
   const isOwner = channel.role === 'owner';
+  const { guard, dialog: stepUp } = useStepUp();
   const error = connect.error instanceof ApiError ? connect.error : null;
 
   return (
@@ -313,7 +333,12 @@ function StripeKeyForm({ channel }: { channel: Channel }) {
           aria-label="Add Stripe key"
           onSubmit={(event) => {
             event.preventDefault();
-            connect.mutate({ apiKey: apiKey.trim() }, { onSuccess: () => setApiKey('') });
+            void guard(async () => {
+              await connect.mutateAsync({ apiKey: apiKey.trim() });
+              setApiKey('');
+            }).catch(() => {
+              // Shown from the mutation's error.
+            });
           }}
         >
           <div className="text-[13.5px] leading-[1.5]">
@@ -337,7 +362,7 @@ function StripeKeyForm({ channel }: { channel: Channel }) {
             error={error?.field('apiKey')}
             hint="Full secret keys (sk_…) are refused. A test key (rk_test_…) lets you try it first."
           />
-          {error && !error.details.length && <ErrorNotice message={error.message} />}
+          <ActionError form error={connect.error} />
           <div>
             <Button type="submit" loading={connect.isPending}>
               Add Stripe
@@ -347,6 +372,7 @@ function StripeKeyForm({ channel }: { channel: Channel }) {
       ) : (
         <ReadOnlyNote>An owner of this publication adds the Stripe key.</ReadOnlyNote>
       )}
+      {stepUp}
     </Section>
   );
 }
@@ -374,6 +400,7 @@ function ConnectedAccount({ channel, canAdmin }: { channel: Channel; canAdmin: b
   const status = useQuery(paymentsQuery(channel.id)).data!;
   const update = useUpdatePayments(channel.id);
   const disconnect = useDisconnectStripe(channel.id);
+  const { guard, dialog: stepUp } = useStepUp();
   const [tax, setTax] = useState(status.taxEnabled);
   const [grace, setGrace] = useState(String(status.graceDays));
   const [saved, setSaved] = useState(false);
@@ -504,7 +531,12 @@ function ConnectedAccount({ channel, canAdmin }: { channel: Channel; canAdmin: b
               variant="danger"
               loading={disconnect.isPending}
               onClick={() =>
-                disconnect.mutate(undefined, { onSuccess: () => setConfirming(false) })
+                void guard(async () => {
+                  await disconnect.mutateAsync(undefined);
+                  setConfirming(false);
+                }).catch(() => {
+                  // Shown from the mutation's error.
+                })
               }
             >
               Disconnect
@@ -512,8 +544,9 @@ function ConnectedAccount({ channel, canAdmin }: { channel: Channel; canAdmin: b
           </>
         }
       >
-        {disconnect.error && <ErrorNotice message={disconnect.error.message} />}
+        <ActionError error={disconnect.error} />
       </Dialog>
+      {stepUp}
     </>
   );
 }

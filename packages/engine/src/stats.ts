@@ -25,7 +25,7 @@ const rate = (part: number, whole: number) =>
   whole > 0 ? Math.round((part / whole) * 10_000) / 10_000 : 0;
 
 export async function broadcastStats(db: D1Database, broadcastId: string): Promise<BroadcastStats> {
-  const totals = await first<{
+  const readTotals = first<{
     sent: number;
     delivered: number;
     bounced: number;
@@ -55,21 +55,7 @@ export async function broadcastStats(db: D1Database, broadcastId: string): Promi
        FROM deliveries WHERE broadcast_id = ?1 AND ifnull(member_id, '') NOT IN ${OLD_TEST_SENDS_SQL}`,
     broadcastId,
   );
-  const t = totals ?? {
-    sent: 0,
-    delivered: 0,
-    bounced: 0,
-    complained: 0,
-    failed: 0,
-    unsubscribed: 0,
-    opened: 0,
-    human_opened: 0,
-    clicked: 0,
-    human_clicked: 0,
-    untracked: 0,
-    untracked_bounced: 0,
-  };
-  const send = (await first<{
+  const readSend = first<{
     track_opens: number;
     track_clicks: number;
     carried_opened: number;
@@ -82,19 +68,8 @@ export async function broadcastStats(db: D1Database, broadcastId: string): Promi
             carried_human_clicked
        FROM broadcasts WHERE id = ?1`,
     broadcastId,
-  )) ?? {
-    track_opens: 1,
-    track_clicks: 1,
-    carried_opened: 0,
-    carried_human_opened: 0,
-    carried_clicked: 0,
-    carried_human_clicked: 0,
-  };
-  const opened = t.opened + send.carried_opened;
-  const humanOpened = t.human_opened + send.carried_human_opened;
-  const clicked = t.clicked + send.carried_clicked;
-  const humanClicked = t.human_clicked + send.carried_human_clicked;
-  const links = await all<{
+  );
+  const readLinks = all<{
     url: string;
     destination: string | null;
     position: number;
@@ -113,6 +88,33 @@ export async function broadcastStats(db: D1Database, broadcastId: string): Promi
       WHERE l.broadcast_id = ?1 GROUP BY l.id ORDER BY human_clicks DESC, l.position`,
     broadcastId,
   );
+  const [totals, broadcast, links] = await Promise.all([readTotals, readSend, readLinks]);
+  const t = totals ?? {
+    sent: 0,
+    delivered: 0,
+    bounced: 0,
+    complained: 0,
+    failed: 0,
+    unsubscribed: 0,
+    opened: 0,
+    human_opened: 0,
+    clicked: 0,
+    human_clicked: 0,
+    untracked: 0,
+    untracked_bounced: 0,
+  };
+  const send = broadcast ?? {
+    track_opens: 1,
+    track_clicks: 1,
+    carried_opened: 0,
+    carried_human_opened: 0,
+    carried_clicked: 0,
+    carried_human_clicked: 0,
+  };
+  const opened = t.opened + send.carried_opened;
+  const humanOpened = t.human_opened + send.carried_human_opened;
+  const clicked = t.clicked + send.carried_clicked;
+  const humanClicked = t.human_clicked + send.carried_human_clicked;
   // Until the provider reports delivery, a sent message that hasn't bounced counts as delivered.
   const delivered = Math.max(t.delivered, t.sent - t.bounced);
   // Delivered emails that could show an open: not the ones sent untracked at the person's request.

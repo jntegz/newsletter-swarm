@@ -54,6 +54,7 @@ const EXPECTED_TABLES = [
   'coupons',
   'custom_hostnames',
   'deliveries',
+  'direct_send_days',
   'direct_sends',
   'dispatch_revisions',
   'dispatch_search',
@@ -260,7 +261,6 @@ describe('api worker', () => {
     await env.DB.prepare(
       "INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at) VALUES ('ff_1', 'founding_level', 'platform', NULL, 1, 0)",
     ).run();
-    await env.CACHE.delete('flags:v1:-:-');
     const res = await SELF.fetch('https://api.test/api/v1/flags');
     const body = (await res.json()) as { data: { flags: Record<string, boolean> } };
     expect(Object.keys(body.data.flags).sort()).toEqual([...FLAG_KEYS].sort());

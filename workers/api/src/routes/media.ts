@@ -1,6 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { all, first, run } from '@swarm/db';
+import { all, batch, first, run } from '@swarm/db';
 import { MediaAssetSchema, UpdateMediaSchema, idPattern, newId } from '@swarm/domain';
+import { bumpCacheStatement } from '@swarm/engine';
 import { ApiError } from '@swarm/runtime';
 import { requireAuth, requireChannel } from '../lib/access';
 import { appendAudit } from '../lib/audit';
@@ -189,14 +190,16 @@ media.openapi(
       input.focalPoint === undefined
         ? { x: row.focal_x, y: row.focal_y }
         : { x: input.focalPoint?.x ?? null, y: input.focalPoint?.y ?? null };
-    await run(
-      e.DB,
-      'UPDATE media SET alt_text = ?1, focal_x = ?2, focal_y = ?3 WHERE id = ?4',
-      alt,
-      focal.x,
-      focal.y,
-      mediaId,
-    );
+    await batch(e.DB, [
+      e.DB.prepare('UPDATE media SET alt_text = ?1, focal_x = ?2, focal_y = ?3 WHERE id = ?4').bind(
+        alt,
+        focal.x,
+        focal.y,
+        mediaId,
+      ),
+      // Cached site pages carry both.
+      bumpCacheStatement(e.DB, row.channel_id, Date.now()),
+    ]);
     const updated = await first<MediaRow>(
       e.DB,
       `SELECT ${COLUMNS} FROM media WHERE id = ?1`,
@@ -230,7 +233,12 @@ media.openapi(
     if (sold) {
       throw new ApiError('conflict', 'A product uses this file. Remove it from the product first.');
     }
-    await run(e.DB, 'UPDATE media SET deleted_at = ?1 WHERE id = ?2', Date.now(), mediaId);
+    const now = Date.now();
+    await batch(e.DB, [
+      e.DB.prepare('UPDATE media SET deleted_at = ?1 WHERE id = ?2').bind(now, mediaId),
+      // Cached site pages would go on pointing at a file that is gone.
+      bumpCacheStatement(e.DB, row.channel_id, now),
+    ]);
     await e.MEDIA.delete(row.r2_key);
     await appendAudit(e.DB, {
       workspaceId: access.workspaceId,

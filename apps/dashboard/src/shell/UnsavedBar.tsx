@@ -5,20 +5,7 @@
 import { Button } from '@swarm/ui/components';
 import { useEffect, useState } from 'react';
 import * as Icon from '../icons';
-
-/** Asks before the tab closes or reloads while `dirty`. */
-export function useUnsavedGuard(dirty: boolean) {
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      // Older browsers need returnValue set to show the prompt.
-      event.returnValue = '';
-    };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty]);
-}
+import { useUnsavedGuard } from './unsaved';
 
 interface UnsavedBarProps {
   /** Something differs from what is saved. */

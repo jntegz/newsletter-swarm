@@ -176,7 +176,7 @@ ${settings.pitch ? `<p>${h(settings.pitch)}</p>` : ''}
 <div class="cf-turnstile" data-sitekey="${h(env.TURNSTILE_SITE_KEY)}" data-action="sponsor"></div>
 <p class="sw-muted">Nothing is charged here. ${h(channel.name)} reviews your request and arranges payment with you directly.</p>
 <button type="submit">Send request</button>
-</form></article><script src="${TURNSTILE_SCRIPT}" async defer></script>`,
+</form></article><script nonce="${h(c.get('nonce'))}" src="${TURNSTILE_SCRIPT}" async defer></script>`,
     }),
     { cache: 'private' },
   );

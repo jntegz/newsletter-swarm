@@ -616,11 +616,14 @@ export const SUNSET_NOTICE_DAYS = 14;
  * later gets a fresh notice. Shorter than the shortest period (90 days).
  */
 export const SUNSET_NOTICE_VALID_DAYS = 60;
-/** Notices sent per run, across Channels: each is one email, and the cron runs every 5 minutes. */
+/** Notices tried per run, across Channels: each is one email. */
 export const SUNSET_NOTICE_BATCH = 50;
 /** Every automatic unsubscribe's reason starts with this, so a publisher can find and review them. */
 export const SUNSET_REASON_PREFIX = 'Automatic: inactive-reader rule';
-const SUNSET_BATCH = 500;
+/** People handled per run, across Channels: an unsubscribe is a handful of queries. */
+const SUNSET_BATCH = 100;
+/** Where a pass that didn't fit in one run goes on (event_cursors): Channel and Member rowids. */
+const SUNSET_AT = { channel: 'inactive-readers:channel', member: 'inactive-readers:member' };
 const DAY_MS = 86_400_000;
 /** retention.ts MONTH_MS, an average month. */
 const RETENTION_MONTH_MS = 2_629_746_000;
@@ -630,19 +633,64 @@ export interface SunsetResult {
   noticed: number;
   /** Channels whose period is longer than the history the workspace keeps: nothing is done there. */
   unmeasurable: number;
+  /** People (or a whole Channel) this run couldn't handle. The next pass tries them again. */
+  failures: { id: string; error: unknown }[];
+  /** The pass isn't finished: call again, and it goes on where this run stopped. */
+  more: boolean;
 }
 
 interface SunsetCandidate {
+  row: number;
   id: string;
   email: string;
   sunset_notice_at: number | null;
   sent: number;
 }
 
+async function sunsetPosition(db: D1Database): Promise<{ channel: number; member: number }> {
+  const rows = await all<{ name: string; value: number }>(
+    db,
+    'SELECT name, value FROM event_cursors WHERE name IN (?1, ?2)',
+    SUNSET_AT.channel,
+    SUNSET_AT.member,
+  );
+  const at = (name: string) => rows.find((row) => row.name === name)?.value ?? 0;
+  return { channel: at(SUNSET_AT.channel), member: at(SUNSET_AT.member) };
+}
+
+/** Keeps where to go on, or forgets it (null) once a pass has reached the end. */
+async function saveSunsetPosition(
+  db: D1Database,
+  position: { channel: number; member: number } | null,
+  now: number,
+): Promise<void> {
+  if (!position) {
+    await run(
+      db,
+      'DELETE FROM event_cursors WHERE name IN (?1, ?2)',
+      SUNSET_AT.channel,
+      SUNSET_AT.member,
+    );
+    return;
+  }
+  await run(
+    db,
+    `INSERT INTO event_cursors (name, value, updated_at) VALUES (?1, ?2, ?5), (?3, ?4, ?5)
+     ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    SUNSET_AT.channel,
+    position.channel,
+    SUNSET_AT.member,
+    position.member,
+    now,
+  );
+}
+
 /**
  * Unsubscribes readers who haven't opened or clicked for a Channel's `sunsetDays`. Off unless the
- * owner chose a time. Runs from the five-minute cron, in batches, through the same path as someone
- * leaving themselves. A person's status changes only on positive evidence:
+ * owner chose a time. The jobs worker runs one pass over everyone a day, in batches, through the
+ * same path as someone leaving themselves. A pass takes each person once, so someone whose notice
+ * can't be sent is logged, isn't marked as told, and is passed by until the next one instead of
+ * coming first again in every run. A person's status changes only on positive evidence:
  *
  * - The whole period is measured. Engagement is read from the person's own deliveries since the
  *   cutoff, not from the 90-day score, and only where the workspace keeps delivery history for at
@@ -669,7 +717,9 @@ export async function sunsetInactiveMembers(
   now = Date.now(),
 ): Promise<SunsetResult> {
   const { db } = deps;
+  const from = await sunsetPosition(db);
   const channels = await all<{
+    row: number;
     id: string;
     name: string;
     slug: string;
@@ -679,16 +729,33 @@ export async function sunsetInactiveMembers(
     months: number;
   }>(
     db,
-    `SELECT c.id, c.name, c.slug, c.branding_json, c.workspace_id,
+    `SELECT c.rowid AS row, c.id, c.name, c.slug, c.branding_json, c.workspace_id,
             json_extract(c.settings_json, '$.sunsetDays') AS days,
             w.engagement_retention_months AS months
        FROM channels c JOIN workspaces w ON w.id = c.workspace_id
-      WHERE c.deleted_at IS NULL AND c.status = 'active'
-        AND json_extract(c.settings_json, '$.sunsetDays') >= 90 AND ${profilingSql('c')}`,
+      WHERE c.rowid >= ?1 AND c.deleted_at IS NULL AND c.status = 'active'
+        AND json_extract(c.settings_json, '$.sunsetDays') >= 90 AND ${profilingSql('c')}
+      ORDER BY c.rowid`,
+    from.channel,
   );
-  const result: SunsetResult = { unsubscribed: 0, noticed: 0, unmeasurable: 0 };
+  const result: SunsetResult = {
+    unsubscribed: 0,
+    noticed: 0,
+    unmeasurable: 0,
+    failures: [],
+    more: false,
+  };
   let noticeBudget = SUNSET_NOTICE_BATCH;
+  let places = SUNSET_BATCH;
+  /** Where the next run goes on; null while everything so far was finished. */
+  let stopped: { channel: number; member: number } | null = null;
   for (const channel of channels) {
+    // The last person handled here, by a run before this one.
+    let handled = channel.row === from.channel ? from.member : 0;
+    if (places <= 0) {
+      stopped = { channel: channel.row, member: handled };
+      break;
+    }
     const cutoff = now - channel.days * DAY_MS;
     // Where the workspace's engagement history ends. Older deliveries no longer name the person
     // (or are about to, the retention job works in batches), so the period can't be seen in full
@@ -702,16 +769,19 @@ export async function sunsetInactiveMembers(
     const counted = `d.member_id = m.id AND d.sent_at >= ?2 AND d.sent_at < ?6
           AND d.status NOT IN ('failed', 'bounced') AND d.tracked = 1
           AND EXISTS (SELECT 1 FROM broadcasts b WHERE b.id = d.broadcast_id AND b.track_opens = 1)`;
-    const rows = await all<SunsetCandidate>(
-      db,
-      `SELECT id, email, sunset_notice_at, sent FROM (
-         SELECT m.id, m.email, m.sunset_notice_at,
+    let rows: SunsetCandidate[];
+    try {
+      rows = await all<SunsetCandidate>(
+        db,
+        `SELECT row, id, email, sunset_notice_at, sent FROM (
+         SELECT m.rowid AS row, m.id, m.email, m.sunset_notice_at,
                 (SELECT count(*) FROM deliveries d WHERE ${counted}) AS sent,
                 (SELECT count(*) FROM deliveries d WHERE ${counted}
                     AND d.opened_at IS NOT NULL AND d.human_opened_at IS NULL
                     AND d.human_clicked_at IS NULL) AS machine_only
            FROM members m JOIN member_engagement e ON e.member_id = m.id
           WHERE m.channel_id = ?1 AND m.status = 'active' AND m.created_at < ?2
+            AND m.id > coalesce((SELECT p.id FROM members p WHERE p.rowid = ?9), '')
             AND m.tracking_opt_out_at IS NULL AND m.emails_off_at IS NULL
             AND coalesce(m.sunset_kept_at, 0) < ?2
             AND (m.sunset_notice_at IS NULL OR m.sunset_notice_at < ?7)
@@ -723,38 +793,61 @@ export async function sunsetInactiveMembers(
                              WHERE me.member_id = m.id AND me.kind = 'paid'
                                AND (me.expires_at IS NULL OR me.expires_at > ?5)))
         WHERE sent >= ?3 AND machine_only * 2 < sent
-        LIMIT ${SUNSET_BATCH}`,
-      channel.id,
-      cutoff,
-      SUNSET_MIN_SENT,
-      now - 7 * DAY_MS,
-      now,
-      now - DAY_MS,
-      graceCutoff,
-      historyFloor,
-    );
+        ORDER BY id LIMIT ?10`,
+        channel.id,
+        cutoff,
+        SUNSET_MIN_SENT,
+        now - 7 * DAY_MS,
+        now,
+        now - DAY_MS,
+        graceCutoff,
+        historyFloor,
+        handled,
+        places,
+      );
+    } catch (error) {
+      result.failures.push({ id: channel.id, error });
+      continue;
+    }
     const validFrom = now - SUNSET_NOTICE_VALID_DAYS * DAY_MS;
     for (const row of rows) {
       const noticed = row.sunset_notice_at;
-      if (noticed !== null && noticed >= validFrom && noticed < graceCutoff) {
-        const reason =
-          `${SUNSET_REASON_PREFIX} (${channel.days} days): ${row.sent} emails with an open pixel ` +
-          `since ${dayOf(cutoff)} and no opens or clicks; told on ${dayOf(noticed)}.`;
-        if (await unsubscribeMember(db, row.id, reason, now)) result.unsubscribed += 1;
-        continue;
+      const told = noticed !== null && noticed >= validFrom && noticed < graceCutoff;
+      if (!told && noticeBudget <= 0) {
+        stopped = { channel: channel.row, member: handled };
+        break;
       }
-      if (noticeBudget <= 0) continue;
-      noticeBudget -= 1;
-      await sendSunsetNotice(deps, channel, row, now);
-      await run(
-        db,
-        "UPDATE members SET sunset_notice_at = ?1 WHERE id = ?2 AND status = 'active'",
-        now,
-        row.id,
-      );
-      result.noticed += 1;
+      try {
+        if (told) {
+          const reason =
+            `${SUNSET_REASON_PREFIX} (${channel.days} days): ${row.sent} emails with an open pixel ` +
+            `since ${dayOf(cutoff)} and no opens or clicks; told on ${dayOf(noticed)}.`;
+          if (await unsubscribeMember(db, row.id, reason, now)) result.unsubscribed += 1;
+        } else {
+          noticeBudget -= 1;
+          await sendSunsetNotice(deps, channel, row, now);
+          await run(
+            db,
+            "UPDATE members SET sunset_notice_at = ?1 WHERE id = ?2 AND status = 'active'",
+            now,
+            row.id,
+          );
+          result.noticed += 1;
+        }
+      } catch (error) {
+        result.failures.push({ id: row.id, error });
+      }
+      handled = row.row;
     }
+    if (stopped) break;
+    if (rows.length === places) {
+      stopped = { channel: channel.row, member: handled };
+      break;
+    }
+    places -= rows.length;
   }
+  if (stopped || from.channel) await saveSunsetPosition(db, stopped, now);
+  result.more = stopped !== null;
   return result;
 }
 

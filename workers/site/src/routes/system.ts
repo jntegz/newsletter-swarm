@@ -23,9 +23,9 @@ import { crossSite } from './reader';
 
 export const system = new Hono<SiteBindings>();
 
-system.get('/robots.txt', async (c) => {
+system.get('/robots.txt', (c) => {
   const channel = c.get('channel');
-  const policy = await botPolicy(c.get('env'), channel);
+  const policy = botPolicy(channel);
   const lines = ['User-agent: *', 'Allow: /', 'Disallow: /_swarm/', ''];
   if (policy.blocked.length > 0) {
     // One group for every blocked crawler: a named group replaces the * group for that crawler.
@@ -81,7 +81,7 @@ system.get('/_swarm/site.css', async (c) => {
  */
 system.post('/_swarm/subscribe', async (c) => {
   const env = c.get('env');
-  const form = await siteForm(env, c.get('channel'));
+  const form = await siteForm(c);
   if (form) {
     c.header('cache-control', 'no-store');
     return c.redirect(captureAction(env, form.id), 307);
@@ -131,12 +131,13 @@ system.post('/_swarm/prompt/dismiss', async (c) => {
   if (id && placement?.success && placement.data.cooldownDays > 0) {
     const now = Date.now();
     const until = now + placement.data.cooldownDays * 86_400_000;
-    setCookie(c, promptCookieName(env), writeDismissals(readDismissals(c, now), id, until), {
+    const { value, maxAge } = writeDismissals(readDismissals(c, now), id, until, now);
+    setCookie(c, promptCookieName(env), value, {
       path: '/',
       secure: env.SITE_SCHEME === 'https',
       httpOnly: true,
       sameSite: 'Lax',
-      maxAge: 365 * 86_400,
+      maxAge,
     });
   }
   return c.redirect(back, 303);

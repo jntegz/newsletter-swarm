@@ -317,7 +317,7 @@ A failed attempt is retried with exponential backoff, up to 9 attempts in all (t
 
 A delivery that still fails after that is `failed`. Each attempt is signed afresh, so `t` changes between attempts while the body and `Swarm-Event-Id` stay the same.
 
-**How many at once.** At most 4 deliveries are in flight to one endpoint at a time (`WEBHOOK_ENDPOINT_MAX_CONCURRENT`), test events and redrives included. A delivery that finds 4 already waiting on the endpoint tries again 5 seconds later without using an attempt, so a slow endpoint gets its events a little later instead of tying up the deliveries of every other endpoint. Time spent waiting on a workspace's endpoints also counts against that workspace's share of each minute, as before.
+**How many at once.** At most 4 deliveries are in flight to one endpoint at a time (`WEBHOOK_ENDPOINT_MAX_CONCURRENT`), test events and redrives included. A delivery that finds 4 already waiting on the endpoint tries again 20 to 40 seconds later without using an attempt, so a slow endpoint gets its events a little later instead of tying up the deliveries of every other endpoint. Time spent waiting on a workspace's endpoints also counts against that workspace's share of each minute, as before.
 
 ## Idempotency
 

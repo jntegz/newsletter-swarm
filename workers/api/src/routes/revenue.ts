@@ -2,7 +2,7 @@
 // from member_subscriptions (entitlements) and payments (money that moved); Stripe stays the
 // ledger of record.
 import { createRoute } from '@hono/zod-openapi';
-import { all, first, toIso } from '@swarm/db';
+import { all, first, run, toIso } from '@swarm/db';
 import {
   GiftPassSchema,
   MoneyListQuerySchema,
@@ -16,7 +16,7 @@ import {
   type Pledge,
   type Revenue,
 } from '@swarm/domain';
-import { composeMessage } from '@swarm/engine';
+import { classifySendError, composeMessage } from '@swarm/engine';
 import { escapeHtml } from '@swarm/mail';
 import { ApiError } from '@swarm/runtime';
 import { requireChannel } from '../lib/access';
@@ -398,9 +398,20 @@ revenue.openapi(
       NOTIFY_BATCH,
     );
     const mail = mailer(e);
+    let notified = 0;
     let emailed = 0;
     const now = Date.now();
     for (const row of rows) {
+      // Taken before the email goes out, so a second click can't send the same person another.
+      const taken = await first(
+        db,
+        `UPDATE pledges SET status = 'notified', notified_at = ?1
+          WHERE id = ?2 AND status = 'open' RETURNING id`,
+        now,
+        row.id,
+      );
+      if (!taken) continue;
+      notified += 1;
       if (row.status === 'active' || row.status === 'paused') {
         const message = await composeMessage(db, {
           key: 'pledge',
@@ -414,22 +425,30 @@ revenue.openapi(
             html: `<p>You pledged to support ${escapeHtml(name)}. Paid subscriptions are open now.</p><p><a href="${escapeHtml(link)}">See plans</a></p><p>Nothing is charged until you subscribe.</p>`,
           },
         });
-        await mail.send({
-          category: 'pledge',
-          from: { name, address: e.MAIL_FROM },
-          to: row.email,
-          subject: message.subject,
-          text: message.text,
-          html: message.html,
-        });
-        emailed += 1;
+        try {
+          await mail.send({
+            category: 'pledge',
+            from: { name, address: e.MAIL_FROM },
+            to: row.email,
+            subject: message.subject,
+            text: message.text,
+            html: message.html,
+          });
+          emailed += 1;
+        } catch (error) {
+          // An address the email service refuses stays notified: asking again would only stop here
+          // again, before everyone after it. Anything else puts the pledge back for the next call.
+          if (classifySendError(error).kind === 'failed') continue;
+          await run(
+            db,
+            `UPDATE pledges SET status = 'open', notified_at = NULL
+              WHERE id = ?1 AND status = 'notified' AND notified_at = ?2`,
+            row.id,
+            now,
+          );
+          throw error;
+        }
       }
-      await db
-        .prepare(
-          `UPDATE pledges SET status = 'notified', notified_at = ?1 WHERE id = ?2 AND status = 'open'`,
-        )
-        .bind(now, row.id)
-        .run();
     }
     const left = await first<{ n: number }>(
       db,
@@ -437,9 +456,9 @@ revenue.openapi(
       channelId,
     );
     await audit(c, access, 'pledges.notified', 'channel', channelId, {
-      notified: rows.length,
+      notified,
       emailed,
     });
-    return c.json({ data: { notified: rows.length, emailed, remaining: left?.n ?? 0 } }, 200);
+    return c.json({ data: { notified, emailed, remaining: left?.n ?? 0 } }, 200);
   },
 );

@@ -5,7 +5,14 @@
 // itself is covered by workers/api/tests/app-directory.test.ts.
 import { expect, test, type Page } from '@playwright/test';
 import { DASHBOARD_PORT } from '../workers';
-import { enableWorkspaceFlag, expectAccessible, localSql, PNG, signIn } from './helpers';
+import {
+  addAuthenticatorApp,
+  enableWorkspaceFlag,
+  expectAccessible,
+  localSql,
+  PNG,
+  signIn,
+} from './helpers';
 
 const DASHBOARD = `http://localhost:${DASHBOARD_PORT}`;
 
@@ -31,7 +38,7 @@ test('a developer lists an OAuth app and an operator finds it in Apps', async ({
   await signIn(page, request, `apps-${stamp}@example.com`);
   const me = await api<{ workspaces: { id: string }[] }>(page, 'GET', '/api/v1/auth/session');
   const workspaceId = me.workspaces[0]!.id;
-  // Before anything reads the workspace's flags (cached for a minute).
+  // Before anything reads the workspace's flags.
   enableWorkspaceFlag('app_directory', workspaceId);
   const channel = await api<{ id: string }>(
     page,
@@ -39,6 +46,8 @@ test('a developer lists an OAuth app and an operator finds it in Apps', async ({
     `/api/v1/workspaces/${workspaceId}/channels`,
     { name: 'Field Notes', slug: `apps-${stamp.toString(36)}` },
   );
+  // Registering an app needs a fresh second-factor check.
+  await addAuthenticatorApp(page);
   await api(page, 'POST', `/api/v1/workspaces/${workspaceId}/oauth-apps`, {
     name: app,
     clientType: 'public',

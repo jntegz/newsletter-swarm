@@ -1,13 +1,23 @@
 // Redirects, evaluated before rendering: the Channel's own (site_redirects, exact path match), then
 // trailing-slash normalisation ("/about/" → "/about"). Only GET and HEAD are redirected, and the
-// platform's /_swarm routes are never shadowed.
-import { first } from '@swarm/db';
-import type { SiteChannel } from '../context';
-import type { SiteEnv } from '../env';
+// platform's /_swarm routes are never shadowed. The Channel's own is read with the Channel itself
+// (tenant.ts), so a page view asks the database once.
 
 interface RedirectTarget {
   location: string;
   status: 301 | 302 | 307 | 308;
+}
+
+/** The Channel's redirect for a requested path, as tenant.ts reads it. */
+export interface RedirectRow {
+  to: string;
+  status: number;
+}
+
+/** The paths to look a redirect up by: as requested first, then without extra slashes. */
+export interface RedirectPaths {
+  path: string;
+  trimmed: string;
 }
 
 const STATUSES = new Set([301, 302, 307, 308]);
@@ -27,38 +37,36 @@ function safeTarget(to: string): string | null {
   }
 }
 
-export async function findRedirect(
-  env: SiteEnv,
-  channel: SiteChannel,
-  method: string,
-  url: URL,
-): Promise<RedirectTarget | null> {
+/** The paths this request could be redirected by, or null when it never is. */
+export function redirectPaths(method: string, url: URL): RedirectPaths | null {
   if (method !== 'GET' && method !== 'HEAD') return null;
   const path = url.pathname;
   if (path === '/_swarm' || path.startsWith('/_swarm/') || path.length > 512) return null;
 
   // Collapsing leading slashes too means a normalised Location can never be protocol-relative
   // ("//evil.example/" must not become "//evil.example").
-  const trimmed = `/${path.replace(/^\/+/, '').replace(/\/+$/, '')}`;
-  const row = await first<{ to_location: string; status_code: number }>(
-    env.DB,
-    `SELECT to_location, status_code FROM site_redirects
-      WHERE channel_id = ?1 AND from_path IN (?2, ?3)
-      ORDER BY from_path = ?2 DESC LIMIT 1`,
-    channel.id,
-    path,
-    trimmed,
-  );
+  return { path, trimmed: `/${path.replace(/^\/+/, '').replace(/\/+$/, '')}` };
+}
+
+/** Where this request goes instead: by the Channel's own redirect `row`, then by its slashes. */
+export function redirectFor(
+  row: RedirectRow | null,
+  method: string,
+  url: URL,
+): RedirectTarget | null {
+  const paths = redirectPaths(method, url);
+  if (!paths) return null;
+  const { path, trimmed } = paths;
   if (row) {
-    const target = safeTarget(row.to_location);
-    if (target && STATUSES.has(row.status_code)) {
+    const target = safeTarget(row.to);
+    if (target && STATUSES.has(row.status)) {
       // Carry the query string over to a path target that has none of its own.
       const location =
         target.startsWith('/') && !target.includes('?') && url.search
           ? `${target}${url.search}`
           : target;
       if (location !== `${path}${url.search}`) {
-        return { location, status: row.status_code as RedirectTarget['status'] };
+        return { location, status: row.status as RedirectTarget['status'] };
       }
     }
   }

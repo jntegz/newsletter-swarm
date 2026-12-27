@@ -99,8 +99,9 @@ export type SvixScope = 'resend' | 'smtp-feedback';
 
 /**
  * True the first time a webhook event key is seen within `lifetimeMs`, so a captured request
- * can't be applied again while it still passes its sender's checks. Also clears expired keys.
- * Every provider shares svix_webhook_ids; each key starts with its provider.
+ * can't be applied again while it still passes its sender's checks. Every provider shares
+ * svix_webhook_ids; each key starts with its provider. Expired keys are deleted once a day by the
+ * jobs worker, and one that is still there doesn't count.
  */
 export async function claimWebhookId(
   db: D1Database,
@@ -108,13 +109,16 @@ export async function claimWebhookId(
   lifetimeMs: number,
   now = Date.now(),
 ): Promise<boolean> {
-  const [, inserted] = await db.batch([
-    db.prepare('DELETE FROM svix_webhook_ids WHERE expires_at < ?1').bind(now),
-    db
-      .prepare('INSERT OR IGNORE INTO svix_webhook_ids (id, expires_at) VALUES (?1, ?2)')
-      .bind(key, now + lifetimeMs),
-  ]);
-  return (inserted?.meta.changes ?? 0) > 0;
+  const claimed = await db
+    .prepare(
+      `INSERT INTO svix_webhook_ids (id, expires_at) VALUES (?1, ?2)
+       ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at
+         WHERE svix_webhook_ids.expires_at < ?3
+       RETURNING id`,
+    )
+    .bind(key, now + lifetimeMs, now)
+    .first();
+  return claimed !== null;
 }
 
 /** Forgets a key whose event could not be applied, so the sender's retry is accepted. */
@@ -124,7 +128,7 @@ export async function releaseWebhookId(db: D1Database, key: string): Promise<voi
 
 /**
  * True the first time a verified svix-id is seen, so a captured request can't be applied again
- * within the time check. Also clears ids too old to pass it.
+ * within the time check.
  */
 export function claimSvixId(
   db: D1Database,

@@ -18,7 +18,7 @@ import {
 } from '@swarm/engine';
 import { parseKeyring } from '@swarm/tokens';
 import { describe, expect, it } from 'vitest';
-import { addField, addMember, count, one, seedChannel } from './helpers';
+import { addField, addMember, count, one, planOf, seedChannel } from './helpers';
 
 const markerKeys = parseKeyring(env.TEST_FIELD_KEYS);
 
@@ -97,6 +97,43 @@ describe('departed subscribers', () => {
       email: row!.email,
       status: 'unsubscribed',
     });
+  });
+});
+
+describe('finding departed subscribers', () => {
+  it('counts from the last change for someone who bounced, at the edge of the period', async () => {
+    const { channelId } = await seedChannel();
+    const now = Date.now() + 30 * DAY;
+    const bounced = async (updatedAt: number) => {
+      const id = await addMember(channelId, unique('bounced'), {
+        status: 'bounced',
+        firstName: 'Tabitha',
+      });
+      await env.DB.prepare('UPDATE members SET updated_at = ?1 WHERE id = ?2')
+        .bind(updatedAt, id)
+        .run();
+      return id;
+    };
+    const past = await bounced(now - 24 * MONTH_MS - 1);
+    const within = await bounced(now - 24 * MONTH_MS + 1);
+    await reduceDepartedMembers(env.DB, now);
+    const name = async (id: string) =>
+      (await one<{ first_name: string | null }>(
+        'SELECT first_name FROM members WHERE id = ?1',
+        id,
+      ))!.first_name;
+    expect(await name(past)).toBe(null);
+    expect(await name(within)).toBe('Tabitha');
+  });
+
+  it('reads the index of departures, up to the shortest period', async () => {
+    const at = Date.now();
+    expect(
+      await planOf((db) => reduceDepartedMembers(db, at), 'AND m.unsubscribed_at < ?1'),
+    ).toContain('members_departed (status=? AND unsubscribed_at<?)');
+    expect(
+      await planOf((db) => reduceDepartedMembers(db, at), 'm.unsubscribed_at IS NULL'),
+    ).toContain('members_departed (status=? AND unsubscribed_at=?)');
   });
 });
 

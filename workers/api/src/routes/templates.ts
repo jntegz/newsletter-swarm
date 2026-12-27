@@ -31,7 +31,7 @@ import {
   type TemplateSummary,
 } from '@swarm/domain';
 import { coverOf, previewHtml, renderForWorkspace } from '@swarm/engine';
-import { D1FlagStore, FlagService } from '@swarm/flags';
+import { cachedFlags } from '@swarm/flags';
 import { RenderError, personalize } from '@swarm/mail';
 import { ApiError } from '@swarm/runtime';
 import { requireChannel, requireWorkspace } from '../lib/access';
@@ -103,7 +103,7 @@ async function designTemplatesOn(
   channelId: string | null,
 ): Promise<boolean> {
   const e = env(c);
-  return new FlagService(new D1FlagStore(e.DB, e.CACHE)).enabled('design_templates', {
+  return cachedFlags(e).enabled('design_templates', {
     workspaceId,
     ...(channelId ? { channelId } : {}),
   });

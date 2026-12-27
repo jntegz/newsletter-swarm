@@ -46,7 +46,7 @@ The newest 500 items of a feed are kept (the daily cron drops older ones), which
 
 ## Making Dispatches
 
-Fetching stores items as `new`; releasing turns them into Dispatches. Release runs after every check and on every minute cron for sources with new items, so caps and quiet windows are honoured even when the feed is quiet. Each minute looks at up to 25 such sources, at most 5 per workspace, the ones looked at longest ago first (`release_checked_at`), so sources whose items are held back can't keep other sources' items waiting.
+Fetching stores items as `new`; releasing turns them into Dispatches. Release runs after every check and on every minute cron for sources with new items, so caps and quiet windows are honoured even when the feed is quiet. Each minute looks at up to 25 such sources, at most 5 per workspace, the ones looked at longest ago first (`release_checked_at`), so sources whose items are held back can't keep other sources' items waiting. The time is only written when more sources wait than one minute looks at, and a source is claimed only when its caps, quiet window and digest time let it release something, so a feed that has to wait writes nothing.
 
 - **Draft mode.** `each`: one draft per new item, oldest first, at most `maxPerDay` in 24 hours and `minGapMinutes` apart. `digest`: one draft with the new items when `minGapMinutes` has passed since the last one.
 - **Digest days.** With `digestSchedule`, a digest goes when a slot has passed and nothing has gone since it, on top of the other limits. If nothing new is waiting within 24 hours of the slot, there is no digest until the next one, so a post that appears on Saturday doesn't make a "Friday" digest on Saturday. A slot from before the schedule was set releases nothing.

@@ -87,7 +87,7 @@ export async function verifyToken<T = Record<string, unknown>>(
     return { ok: false, reason: 'malformed' };
   }
 
-  const key = await importKey(secret, ['verify']);
+  const key = await hmacKey(secret);
   const signingInput = new TextEncoder().encode(`${version}.${tokenPurpose}.${kid}.${payload}`);
   // crypto.subtle.verify compares in constant time.
   const valid = await crypto.subtle.verify('HMAC', key, macBytes, signingInput);
@@ -117,17 +117,32 @@ function assertPurpose(purpose: string): void {
   if (!PURPOSE_PATTERN.test(purpose)) throw new Error(`invalid token purpose "${purpose}"`);
 }
 
-async function importKey(secret: string, usages: ('sign' | 'verify')[]): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
+/** More than the keys of every ring a worker holds; a worker that sees others starts over. */
+const MAX_CACHED_KEYS = 32;
+const hmacKeys = new Map<string, Promise<CryptoKey>>();
+
+/**
+ * The HMAC-SHA256 key of a secret, imported once per worker: a post to 50 people signs hundreds of
+ * links with the same key.
+ */
+export function hmacKey(secret: string): Promise<CryptoKey> {
+  const cached = hmacKeys.get(secret);
+  if (cached) return cached;
+  const key = crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
-    usages,
+    ['sign', 'verify'],
   );
+  if (hmacKeys.size >= MAX_CACHED_KEYS) hmacKeys.clear();
+  hmacKeys.set(secret, key);
+  // A failed import is not remembered.
+  key.catch(() => hmacKeys.delete(secret));
+  return key;
 }
 
 async function hmac(secret: string, input: string): Promise<Uint8Array> {
-  const key = await importKey(secret, ['sign']);
+  const key = await hmacKey(secret);
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(input)));
 }

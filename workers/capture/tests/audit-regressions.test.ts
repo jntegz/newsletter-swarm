@@ -20,31 +20,13 @@ import {
   recordPublicQueue,
   seedChannel,
   seedForm,
+  solve,
   submitForm,
   submitJson,
+  tokenIn,
   uniqueEmail,
 } from './helpers';
 import { turnstile } from './turnstile';
-
-const WORDS: Record<string, number> = {
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-};
-
-/** Reads the question the page asks and works it out, as a person would. */
-function solve(html: string): string {
-  const match = /What is (\w+) plus (\w+)\?/.exec(html);
-  if (!match) throw new Error('no question on the page');
-  return String(WORDS[match[1]!]! + WORDS[match[2]!]!);
-}
-
-const tokenIn = (html: string) => /name="_challenge" value="([^"]+)"/.exec(html)![1]!;
 
 /** Posts as the challenge page does: from the capture origin itself. */
 const fromChallenge = (id: string, fields: Record<string, string>) =>

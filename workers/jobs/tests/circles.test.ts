@@ -496,8 +496,9 @@ describe('Circle refresh', () => {
 
   it('queues due and stuck Circles from cron, and channel refreshes once per burst', async () => {
     const w = await seedWorld(prng(SEED + 6), 5);
-    const fresh = await addCircle(w, { field: 'email', cmp: 'is_set' });
-    const stale = await addCircle(w, { field: 'email', cmp: 'is_set' });
+    const rule: CircleRule = { field: 'created_at', cmp: 'within_days', value: 30 };
+    const fresh = await addCircle(w, rule);
+    const stale = await addCircle(w, rule);
     const { env: jobs, queue } = jobsEnv();
     await refreshCircle(jobs, fresh, 1, w.now);
     await refreshCircle(jobs, stale, 1, w.now - 2 * 60 * 60 * 1000);

@@ -232,25 +232,41 @@ describe('Direct Send', () => {
       }),
       201,
     );
-    // Today's 10,000 Pro sends, already used.
+    const day = new Date().toISOString().slice(0, 10);
+    const used = async () =>
+      (
+        await env.DB.prepare(
+          `SELECT ifnull((SELECT sends FROM direct_send_days WHERE workspace_id = ?1 AND day = ?2), 0) AS counted,
+                  (SELECT count(*) FROM direct_sends WHERE workspace_id = ?1) AS recorded`,
+        )
+          .bind(busy.workspaceId, day)
+          .all<{ counted: number; recorded: number }>()
+      ).results[0];
+    // Two of today's 10,000 Pro sends are left, and five requests want them at once.
     await env.DB.prepare(
-      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
-       INSERT INTO direct_sends (id, workspace_id, channel_id, kind, status, created_at, updated_at)
-       SELECT printf('dn_%032x', i), ?1, ?2, 'transactional', 'sent', ?3, ?3 FROM n`,
+      'INSERT INTO direct_send_days (workspace_id, day, sends) VALUES (?1, ?2, 9998)',
     )
-      .bind(busy.workspaceId, ch, Date.now())
+      .bind(busy.workspaceId, day)
       .run();
-    const res = await send(
-      { kind: 'transactional', to: { memberId: m.id }, templateId: tpl.id },
-      t,
-      ch,
+    const answers = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        send({ kind: 'transactional', to: { memberId: m.id }, templateId: tpl.id }, t, ch),
+      ),
     );
+    expect(answers.map((a) => a.status).sort()).toEqual([201, 201, 429, 429, 429]);
+    // A refused send is neither counted nor recorded.
+    expect(await used()).toEqual({ counted: 10_000, recorded: 2 });
+    const stats = await data<{ today: { used: number; limit: number } }>(
+      await call('GET', `/api/v1/channels/${ch}/direct-sends/stats`, { cookie: busy.cookie }),
+    );
+    expect(stats.today).toEqual({ used: 10_000, limit: 10_000 });
+    const res = answers.find((a) => a.status === 429)!;
     expect(res.status).toBe(429);
     expect(await errorCode(res)).toBe('rate_limited');
     expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
     // Yesterday's sends don't count.
     await env.DB.prepare(
-      'UPDATE direct_sends SET created_at = created_at - 86400000 WHERE workspace_id = ?1',
+      "UPDATE direct_send_days SET day = date(day, '-1 day') WHERE workspace_id = ?1",
     )
       .bind(busy.workspaceId)
       .run();

@@ -53,6 +53,10 @@ export const ssoConnectionsQuery = (workspaceId: string) =>
 export const needsStepUp = (error: unknown) =>
   error instanceof ApiError && error.field('secondFactor') === 'step_up_required';
 
+/** True when the change needs a second factor and the operator has none yet. */
+export const needsFactor = (error: unknown) =>
+  error instanceof ApiError && error.field('secondFactor') === 'factor_required';
+
 /** True when the browser has no WebAuthn at all (passkey buttons are hidden then). */
 export const passkeysSupported = () =>
   typeof window !== 'undefined' && typeof window.PublicKeyCredential === 'function';

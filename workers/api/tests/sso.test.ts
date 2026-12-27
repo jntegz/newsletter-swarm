@@ -152,7 +152,6 @@ beforeAll(async () => {
   )
     .bind(newId('featureFlag'), Date.now())
     .run();
-  await env.CACHE.delete('flags:v1:-:-');
   ({ keys, jwk } = await keyPair());
   rogueKey = await keyPair();
 });
@@ -1319,13 +1318,11 @@ describe('SSO: when trust in the provider is withdrawn', () => {
   it('turning the sso flag off signs its sessions out, and other sessions keep working', async () => {
     const { owner, cookie, seats } = await signedInTeammate();
     await env.DB.prepare("UPDATE feature_flags SET enabled = 0 WHERE key = 'sso'").run();
-    await env.CACHE.delete('flags:v1:-:-');
     try {
       await signedOut(cookie, seats);
       expect((await call('GET', seats, { cookie: owner.cookie })).status).toBe(200);
     } finally {
       await env.DB.prepare("UPDATE feature_flags SET enabled = 1 WHERE key = 'sso'").run();
-      await env.CACHE.delete('flags:v1:-:-');
     }
   });
 
@@ -1336,7 +1333,6 @@ describe('SSO: when trust in the provider is withdrawn', () => {
     await env.DB.prepare('UPDATE sessions SET created_at = ?1 WHERE token_hash = ?2')
       .bind(Date.now() - (SSO_SESSION_MAX_HOURS * 60 + 1) * 60_000, hash)
       .run();
-    await env.CACHE.delete(`sess:v2:${hash}`);
     await signedOut(cookie, seats);
   });
 });

@@ -3,6 +3,7 @@
 import { useQueryClient, useQueryErrorResetBoundary } from '@tanstack/react-query';
 import { Link, useRouter, type ErrorComponentProps } from '@tanstack/react-router';
 import { useEffect, type ReactNode } from 'react';
+import { PageLoadError, reloadForNewVersion } from './lazyPage';
 
 /** Reports a page that failed. The browser console is where it goes for now. */
 export function reportRouteError(error: unknown) {
@@ -35,9 +36,18 @@ export function RouteError({ error, reset }: ErrorComponentProps) {
   const router = useRouter();
   const queryClient = useQueryClient();
   const queryReset = useQueryErrorResetBoundary();
-  useEffect(() => reportRouteError(error), [error]);
+  const notLoaded = error instanceof PageLoadError;
+  useEffect(() => {
+    reportRouteError(error);
+    if (error instanceof PageLoadError) reloadForNewVersion();
+  }, [error]);
 
   const retry = () => {
+    // Asked for by hand, so it always happens: only a reload finds the new version's files.
+    if (notLoaded) {
+      window.location.reload();
+      return;
+    }
     queryClient.removeQueries({ type: 'inactive' });
     queryReset.reset();
     reset();

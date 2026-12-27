@@ -11,6 +11,9 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // Runs near the database rather than near the operator: one dashboard request makes several
+  // database reads. The site worker stays near its readers.
+  "placement": { "mode": "smart" },
 
   // Local development. Secrets (AUTH_KEYS, TURNSTILE_SECRET_KEY, Google) go in .dev.vars;
   // see .dev.vars.example. Real resource ids for staging and production are written by

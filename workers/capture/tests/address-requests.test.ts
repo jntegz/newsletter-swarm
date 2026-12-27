@@ -1,6 +1,7 @@
 // Data requests from the public request page (/privacy/<channelId>, privacy.ts
 // startAddressRequest): for anyone, subscriber or not, confirmed from the inbox, answered the
-// same whatever is held, rate-limited per IP and address.
+// same whatever is held, behind the same check as a sign-up, and rate-limited per caller, address
+// and publication.
 import { env } from 'cloudflare:test';
 import { newId } from '@swarm/domain';
 import { addressMarker, runPrivacyRequests } from '@swarm/engine';
@@ -10,7 +11,18 @@ import { jobsPrivacyVault } from './vault-fetch';
 import { memberTokenFor } from './links';
 import { audienceDeps } from '../src/context';
 import { parseCaptureEnv } from '../src/env';
-import { addMember, call, mailTo, nextIp, ORIGIN, seedChannel, uniqueEmail } from './helpers';
+import {
+  addMember,
+  call,
+  mailTo,
+  nextIp,
+  ORIGIN,
+  seedChannel,
+  solve,
+  tokenIn,
+  uniqueEmail,
+} from './helpers';
+import { turnstile } from './turnstile';
 
 const fieldKeys = parseKeyring(env.TEST_FIELD_KEYS);
 
@@ -26,7 +38,7 @@ function ask(
       'cf-connecting-ip': options.ip ?? nextIp(),
       ...(options.origin === null ? {} : { origin: options.origin ?? ORIGIN }),
     },
-    body: new URLSearchParams(fields).toString(),
+    body: new URLSearchParams({ 'cf-turnstile-response': 'token', ...fields }).toString(),
   });
 }
 
@@ -180,6 +192,63 @@ describe('the public data request page', () => {
         .status,
     ).toBe(404);
     expect(await confirmPath(foreign)).toEqual([]);
+  });
+
+  it('mails nobody without a passed check, and says the same whatever is held', async () => {
+    const { channelId } = await seedChannel();
+    const held = uniqueEmail('held');
+    await addMember(channelId, held, 'active');
+    const unknown = uniqueEmail('unknown');
+    const form = await (await call(`/privacy/${channelId}`)).text();
+    expect(form).toContain('class="cf-turnstile"');
+    turnstile.pass = false;
+    for (const email of [held, unknown]) {
+      const res = await ask(channelId, { email, kind: 'export' });
+      expect(res.status).toBe(403);
+      expect(await res.text()).toContain('We could not check that you are a person');
+      expect(await confirmPath(email)).toEqual([]);
+    }
+  });
+
+  it('works without JavaScript through a question, once per question', async () => {
+    const { channelId } = await seedChannel();
+    const other = await seedChannel();
+    const form = await (await call(`/privacy/${channelId}`)).text();
+    const solution = { _challenge: tokenIn(form), answer: solve(form) };
+    turnstile.pass = false;
+    // Solved for this publication, so not for another one.
+    const elsewhere = uniqueEmail('elsewhere');
+    await ask(other.channelId, { email: elsewhere, kind: 'export', ...solution });
+    expect(await confirmPath(elsewhere)).toEqual([]);
+
+    const email = uniqueEmail('noscript');
+    const res = await ask(channelId, { email, kind: 'export', ...solution });
+    expect(res.status).toBe(200);
+    expect(await confirmPath(email)).toHaveLength(1);
+    const replay = uniqueEmail('replay');
+    expect((await ask(channelId, { email: replay, kind: 'export', ...solution })).status).toBe(403);
+    expect(await confirmPath(replay)).toEqual([]);
+  });
+
+  it('stops for the hour once one publication has mailed too many addresses', async () => {
+    const { channelId } = await seedChannel();
+    const other = await seedChannel();
+    const limiter = env.RATE_LIMITER.get(
+      env.RATE_LIMITER.idFromName(`rightsChannel:${channelId}`),
+    ) as unknown as { hit(limit: number, windowMs: number): Promise<unknown> };
+    // Everyone else's requests this hour. Requests that fail the check don't count.
+    for (let i = 0; i < 59; i++) await limiter.hit(60, 60 * 60_000);
+    turnstile.pass = false;
+    await ask(channelId, { email: uniqueEmail(), kind: 'export' });
+    turnstile.pass = true;
+    expect((await ask(channelId, { email: uniqueEmail(), kind: 'export' })).status).toBe(200);
+    const held = uniqueEmail('held');
+    await addMember(channelId, held, 'active');
+    for (const email of [held, uniqueEmail('unknown')]) {
+      expect((await ask(channelId, { email, kind: 'export' })).status).toBe(429);
+      expect(await confirmPath(email)).toEqual([]);
+    }
+    expect((await ask(other.channelId, { email: uniqueEmail(), kind: 'export' })).status).toBe(200);
   });
 
   it('is linked from subscriber settings', async () => {

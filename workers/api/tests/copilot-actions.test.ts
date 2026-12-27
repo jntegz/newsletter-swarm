@@ -32,11 +32,6 @@ async function enable(workspaceId: string, key: FlagKey) {
     .run();
 }
 
-async function clearFlagCache(workspaceId: string, channelId: string) {
-  await env.CACHE.delete(`flags:v1:${workspaceId}:-`);
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
-}
-
 async function setMode(workspaceId: string, mode: 'never' | 'destructive' | 'writes') {
   await env.DB.prepare(
     `INSERT INTO agent_settings (workspace_id, mcp_enabled, approval_mode, approval_ttl_hours, updated_at)
@@ -87,7 +82,6 @@ describe('copilot actions', () => {
     channelId = (await createChannel(owner)).id;
     token = (await createKey(owner, { scopes: ['members:write'] })).secret;
     await enable(owner.workspaceId, 'copilot');
-    await clearFlagCache(owner.workspaceId, channelId);
   });
 
   it('is off without copilot_actions', async () => {
@@ -99,7 +93,6 @@ describe('copilot actions', () => {
   describe('with the flag on', () => {
     beforeAll(async () => {
       await enable(owner.workspaceId, 'copilot_actions');
-      await clearFlagCache(owner.workspaceId, channelId);
       await setMode(owner.workspaceId, 'never');
     });
 
@@ -506,7 +499,6 @@ describe('the Copilot allowance', () => {
     channelId = (await createChannel(owner)).id;
     await enable(owner.workspaceId, 'copilot');
     await enable(owner.workspaceId, 'copilot_actions');
-    await clearFlagCache(owner.workspaceId, channelId);
     await setMode(owner.workspaceId, 'never');
   });
 

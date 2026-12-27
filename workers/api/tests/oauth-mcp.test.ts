@@ -40,7 +40,6 @@ async function enableFlag(key: string, workspaceId: string): Promise<void> {
   )
     .bind(newId('featureFlag'), key, workspaceId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:-`);
 }
 
 /** tools/list on /mcp (modern revision). */

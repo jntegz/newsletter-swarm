@@ -3,6 +3,7 @@
 import { env } from 'cloudflare:test';
 import { newId } from '@swarm/domain';
 import {
+  ENGAGEMENT_CONFIRM_MS,
   ENGAGEMENT_FRESH_MS,
   compileCircle,
   engagementSummary,
@@ -11,6 +12,7 @@ import {
   scoreEngagementBatch,
 } from '@swarm/engine';
 import { describe, expect, it } from 'vitest';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { MINUTE_CRON } from '../src/crons';
 import { runScheduled } from '../src/index';
 import { addMember, jobsEnv, one, seedChannel } from './helpers';
@@ -192,6 +194,49 @@ describe('engagement rollup', () => {
     await expect(ids({ field: 'engagement_band', cmp: 'eq', value: 'nope' })).rejects.toThrow(
       /Pick one/,
     );
+  });
+
+  it('writes a score again when it changed or is a few days old, and never lets it go stale', async () => {
+    const world = await seedChannel();
+    await turnOn(world.channelId);
+    const silent = await person(world.channelId);
+    const none = await person(world.channelId);
+    await deliver(
+      world,
+      silent,
+      [2, 3, 4].map((d) => ({ sentAgo: d * DAY })),
+    );
+    const pass = (at: number) =>
+      costOf(env.DB, (db) => scoreEngagementBatch(db, world.channelId, null, at));
+    const computedAt = async (memberId: string) =>
+      (await one<{ computed_at: number }>(
+        'SELECT computed_at FROM member_engagement WHERE member_id = ?1',
+        memberId,
+      ))!.computed_at;
+
+    await pass(now);
+    expect((await pass(now + DAY)).rowsWritten).toBe(0);
+    expect(await computedAt(silent)).toBe(now);
+
+    // They click: only their score is written, at the next pass.
+    await env.DB.prepare(
+      `UPDATE deliveries SET human_opened_at = ?2, human_clicked_at = ?2
+        WHERE id = (SELECT id FROM deliveries WHERE member_id = ?1 LIMIT 1)`,
+    )
+      .bind(silent, now + DAY)
+      .run();
+    await pass(now + 2 * DAY);
+    expect(await computedAt(silent)).toBe(now + 2 * DAY);
+    expect(await computedAt(none)).toBe(now);
+
+    // Every reader takes a score older than ENGAGEMENT_FRESH_MS for missing. Late passes, too.
+    for (let day = 3; day <= 24; day++) {
+      const at = now + day * DAY + (day % 2) * (DAY / 2);
+      const before = await readMemberEngagement(env.DB, world.channelId, [silent, none], at);
+      expect(before.size).toBe(2);
+      await pass(at);
+      expect(at - (await computedAt(none))).toBeLessThanOrEqual(ENGAGEMENT_CONFIRM_MS);
+    }
   });
 
   it('works through a long list in batches, once a day', async () => {

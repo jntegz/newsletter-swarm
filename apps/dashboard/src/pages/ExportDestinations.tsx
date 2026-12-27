@@ -40,7 +40,7 @@ import { useSession } from '../session';
 import { PageHeader } from './Channels';
 import { Section, formatDateTime } from './common';
 import { SUSPENSION_TEXT, confirmable } from './feed-suspension';
-import { formError, useStepUp } from './StepUp';
+import { ActionError, formError, useStepUp } from './StepUp';
 import { lastRunLabel } from './privacy-helpers';
 
 const RANK = { viewer: 0, author: 1, editor: 2, admin: 3, owner: 4 } as const;
@@ -302,7 +302,7 @@ function DestinationRow({
           {stepUp}
         </div>
       )}
-      {formError(adopt.error) && <ErrorNotice message={adopt.error!.message} />}
+      <ActionError error={adopt.error} />
       {destination.lastError && (
         <div className="mt-3">
           <ErrorNotice
@@ -572,7 +572,7 @@ function DestinationDialog({
             onChange={(e) => setSecretAccessKey(e.target.value)}
             error={error?.field('secretAccessKey')}
           />
-          {error && !error.details.length && <ErrorNotice message={error.message} />}
+          <ActionError form error={error} />
         </form>
       </Dialog>
       {stepUp}

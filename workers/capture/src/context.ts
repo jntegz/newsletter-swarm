@@ -5,8 +5,8 @@ import {
   type MemberLinkMinter,
   type SubscribeDeps,
 } from '@swarm/engine';
-import { D1FlagStore, FlagService, type FlagKey } from '@swarm/flags';
-import { createLogger, type RuntimeVariables } from '@swarm/runtime';
+import { cachedFlags, type FlagKey } from '@swarm/flags';
+import { callerNetwork, createLogger, type RuntimeVariables } from '@swarm/runtime';
 import type { Context } from 'hono';
 import { originOf, parseCaptureEnv, type CaptureEnv } from './env';
 import { captureMarkers, noMemberLinks } from './vault';
@@ -22,7 +22,12 @@ export type AppContext = Context<AppEnv>;
 
 export const env = (c: AppContext): CaptureEnv => parseCaptureEnv(c.env);
 
-export const clientIp = (c: AppContext): string => c.req.header('cf-connecting-ip') ?? 'unknown';
+/**
+ * The caller, as the rate limits count them (callerNetwork). Only for limiter keys:
+ * whatever needs the address itself reads the header.
+ */
+export const callerKey = (c: AppContext): string =>
+  callerNetwork(c.req.header('cf-connecting-ip') ?? 'unknown');
 
 const log = createLogger({ service: 'capture' });
 
@@ -84,5 +89,5 @@ export function channelFlag(
   scope: { workspaceId: string; channelId: string },
   key: FlagKey,
 ): Promise<boolean> {
-  return new FlagService(new D1FlagStore(e.DB)).enabled(key, scope);
+  return cachedFlags(e).enabled(key, scope);
 }

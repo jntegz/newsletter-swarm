@@ -61,15 +61,30 @@ export const EXPIRED_PAYMENT_PREFIX = 'expired:';
 
 /** Reduces departed Members past their workspace's period, a bounded batch. Returns how many. */
 export async function reduceDepartedMembers(db: D1Database, now: number): Promise<number> {
-  const rows = await all<{ id: string }>(
-    db,
-    `SELECT m.id FROM members m JOIN channels c ON c.id = m.channel_id
-       JOIN workspaces w ON w.id = c.workspace_id
-      WHERE m.status IN ('unsubscribed', 'bounced', 'complained') AND m.reduced_at IS NULL
-        AND coalesce(m.unsubscribed_at, m.updated_at) < ?1 - w.left_member_retention_months * ${MONTH_MS}
-      LIMIT ${BATCH}`,
-    now,
+  // From members_departed, oldest departures first; CROSS JOIN keeps the workspaces last.
+  const overdue = (since: string, limit: number) =>
+    all<{ id: string }>(
+      db,
+      `SELECT m.id FROM members m CROSS JOIN channels c CROSS JOIN workspaces w
+        WHERE c.id = m.channel_id AND w.id = c.workspace_id
+          AND m.status IN ('unsubscribed', 'bounced', 'complained') AND m.reduced_at IS NULL
+          AND ${since} < ?1 - w.left_member_retention_months * ${MONTH_MS}
+        LIMIT ?2`,
+      now,
+      limit,
+    );
+  // No workspace's period is shorter than the shortest, so the index range ends there.
+  const shortest = `(SELECT min(left_member_retention_months) FROM workspaces)`;
+  const rows = await overdue(
+    `m.unsubscribed_at < ?1 - ${shortest} * ${MONTH_MS} AND m.unsubscribed_at`,
+    BATCH,
   );
+  // A bounce or complaint leaves no unsubscribed_at: the last change counts.
+  if (rows.length < BATCH) {
+    rows.push(
+      ...(await overdue('m.unsubscribed_at IS NULL AND m.updated_at', BATCH - rows.length)),
+    );
+  }
   if (!rows.length) return 0;
   const ids = JSON.stringify(rows.map((r) => r.id));
   const these = 'SELECT value FROM json_each(?1)';

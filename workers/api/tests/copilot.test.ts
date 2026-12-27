@@ -27,15 +27,13 @@ async function data<T>(res: Response, status = 200): Promise<T> {
   return (await json<{ data: T }>(res)).data;
 }
 
-async function enable(workspaceId: string, key: FlagKey, channelIds: string[] = []) {
+async function enable(workspaceId: string, key: FlagKey) {
   await env.DB.prepare(
     `INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at)
      VALUES (?1, ?2, 'workspace', ?3, 1, 0)`,
   )
     .bind(newId('featureFlag'), key, workspaceId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:-`);
-  for (const id of channelIds) await env.CACHE.delete(`flags:v1:${workspaceId}:${id}`);
 }
 
 async function newDispatch(s: Session, channelId: string) {
@@ -114,7 +112,7 @@ describe('copilot', () => {
 
   describe('with the flag on', () => {
     beforeAll(async () => {
-      await enable(owner.workspaceId, 'copilot', [channelId]);
+      await enable(owner.workspaceId, 'copilot');
     });
 
     it('streams subject lines and logs metadata only', async () => {
@@ -252,7 +250,7 @@ describe('copilot', () => {
       const solo = await signIn();
       const soloChannel = (await createChannel(solo)).id;
       const soloDispatch = await newDispatch(solo, soloChannel);
-      await enable(solo.workspaceId, 'copilot', [soloChannel]);
+      await enable(solo.workspaceId, 'copilot');
       const monthStart = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1);
       await addRequests(
         solo.workspaceId,
@@ -300,7 +298,7 @@ describe('copilot', () => {
       const fresh = await signIn();
       const freshChannel = (await createChannel(fresh)).id;
       const freshDispatch = await newDispatch(fresh, freshChannel);
-      await enable(fresh.workspaceId, 'copilot', [freshChannel]);
+      await enable(fresh.workspaceId, 'copilot');
       expect(await burst(fresh, freshDispatch.id)).toEqual({
         admitted: requestsPerMinute,
         refused: 8 - requestsPerMinute,
@@ -311,7 +309,7 @@ describe('copilot', () => {
       const last = await signIn();
       const lastChannel = (await createChannel(last)).id;
       const lastDispatch = await newDispatch(last, lastChannel);
-      await enable(last.workspaceId, 'copilot', [lastChannel]);
+      await enable(last.workspaceId, 'copilot');
       const monthStart = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1);
       await addRequests(
         last.workspaceId,
@@ -395,7 +393,7 @@ describe('copilot', () => {
       ws = await signIn();
       wsChannel = (await createChannel(ws)).id;
       wsDispatch = await newDispatch(ws, wsChannel);
-      await enable(ws.workspaceId, 'copilot', [wsChannel]);
+      await enable(ws.workspaceId, 'copilot');
     });
 
     it('needs the copilot_byok flag', async () => {
@@ -408,7 +406,7 @@ describe('copilot', () => {
     });
 
     it('checks, seals and never returns the key', async () => {
-      await enable(ws.workspaceId, 'copilot_byok', [wsChannel]);
+      await enable(ws.workspaceId, 'copilot_byok');
       const editor = await seatAs(ws.workspaceId, 'editor');
       const forbidden = await call('PUT', keyPath(), {
         cookie: editor.cookie,

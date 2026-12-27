@@ -1,6 +1,7 @@
 import type { ReaderClass, SignupPath, SiteLayout, SiteTemplate } from '@swarm/domain';
 import type { RuntimeVariables } from '@swarm/runtime';
 import type { Context } from 'hono';
+import type { RedirectRow } from './edge/redirects';
 import type { SiteEnv } from './env';
 
 /** The Channel this request is for, resolved from the Host header. */
@@ -36,6 +37,8 @@ export interface SiteChannel {
       dropCaps?: boolean;
     };
     aiBots: 'unset' | 'allow' | 'block' | 'custom';
+    /** The crawlers a 'custom' policy blocks (bot_rules.agent); empty for the other policies. */
+    blockedBots: string[];
     exposeGated: boolean;
     prevNextNav: boolean;
     cacheVersion: number;
@@ -60,6 +63,8 @@ export interface Reader {
 type SiteVariables = RuntimeVariables & {
   env: SiteEnv;
   channel: SiteChannel;
+  /** The Channel's own redirect for the requested path, read with the Channel (tenant.ts). */
+  redirect: RedirectRow | null;
   /** Anonymous by default; the reader middleware sets it from the session cookie. */
   reader: Reader;
   /** A verified search crawler on a Channel that exposes gated content to search engines. */

@@ -14,7 +14,7 @@ import type { SiteBindings, SiteContext } from '../context';
 import {
   dispatchLinks,
   mediaMap,
-  publishedPages,
+  pageLinks,
   recentDispatches,
   sections,
   seriesLinks,
@@ -166,7 +166,7 @@ async function sitePaths(
 ): Promise<{ path: string; title: string; updatedAt?: number }[]> {
   const env = c.get('env');
   const channel = c.get('channel');
-  const [custom, flags] = await Promise.all([publishedPages(env, channel.id), siteFlags(c)]);
+  const [custom, flags] = await Promise.all([pageLinks(env, channel.id, 'all'), siteFlags(c)]);
   const paths: { path: string; title: string; updatedAt?: number }[] = [
     { path: '/', title: 'Home' },
     { path: '/archive', title: 'Archive' },

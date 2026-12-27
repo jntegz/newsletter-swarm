@@ -122,7 +122,7 @@ export async function mailTo(email: string): Promise<StoredMail[]> {
   return new DevMailbox(env.DEV_MAILBOX).list({ to: email });
 }
 
-export const PUBLIC_PAGE_CACHE = 'public, s-maxage=300, stale-while-revalidate=86400';
+export const PUBLIC_PAGE_CACHE = 'public, max-age=0, s-maxage=300';
 
 /** Counts renders of the stub page, to tell cache hits from misses. */
 export const renders = { count: 0 };
@@ -226,6 +226,16 @@ export function fakeDoh(records: Record<string, { type: number; data: string }[]
       return Response.json(answer ? { Status: 0, Answer: answer } : { Status: 3 });
     },
   };
+}
+
+/**
+ * The Turnstile script tag of a page, with the nonce its CSP allows scripts by. With owner code on
+ * a Channel the policy is 'strict-dynamic', where a script without the nonce never loads.
+ */
+export async function turnstileScript(res: Response): Promise<{ tag: string; nonce: string }> {
+  const nonce = /'nonce-([^']+)'/.exec(res.headers.get('content-security-policy') ?? '')?.[1];
+  const tag = /<script[^>]*challenges\.cloudflare\.com[^>]*>/.exec(await res.text())?.[0];
+  return { tag: tag ?? '', nonce: nonce ?? 'none' };
 }
 
 /** Lets a workspace's code run on the platform address (migrations/0065_site_code_rules.sql). */

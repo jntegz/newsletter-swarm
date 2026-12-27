@@ -20,7 +20,7 @@ import {
 } from '@swarm/engine';
 import { first } from '@swarm/db';
 import type { Hono } from 'hono';
-import { clientIp, env, type AppEnv } from '../context';
+import { callerKey, env, type AppEnv } from '../context';
 import { siteOriginConfig, type CaptureEnv } from '../env';
 import { rateLimit } from '../guard';
 import { brokenLink, expiredLink, h, page, slowDown } from '../pages';
@@ -128,7 +128,7 @@ export function askRoutes(app: Hono<AppEnv>): void {
     const e = env(c);
     const found = await load(e, c.req.param('token'));
     if ('error' in found) return found.error;
-    const wait = await rateLimit(e, [[clientIp(c), 'actionIp']]);
+    const wait = await rateLimit(e, [[callerKey(c), 'actionIp']]);
     if (wait) return slowDown(wait);
     const result = await recordAskAnswers(e.DB, {
       ask: found.ask,

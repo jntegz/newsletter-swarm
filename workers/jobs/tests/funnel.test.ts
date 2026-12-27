@@ -12,9 +12,10 @@ import {
   runFunnelRollup,
 } from '@swarm/engine';
 import { describe, expect, it } from 'vitest';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { MINUTE_CRON } from '../src/crons';
 import { runScheduled } from '../src/index';
-import { jobsEnv, seedChannel } from './helpers';
+import { jobsEnv, planOf, seedChannel } from './helpers';
 
 // One clock for the file: the open pass keeps a time cursor, so time only moves forward.
 let clock = Date.now();
@@ -337,6 +338,23 @@ describe('funnel rollup', () => {
       [yesterday, formId, 3],
       [today, formId, 9],
     ]);
+  });
+
+  it('looks up each form’s two days and writes nothing when no number changed', async () => {
+    const { workspaceId, channelId } = await seedChannel();
+    const formId = await addForm(workspaceId, channelId);
+    const now = Date.now();
+    await env.DB.prepare(
+      'INSERT INTO capture_form_daily (form_id, day, views, submissions) VALUES (?1, ?2, 5, 1)',
+    )
+      .bind(formId, analyticsDay(now))
+      .run();
+    await rollupFunnelFormViews(env.DB, now);
+    const again = await costOf(env.DB, (db) => rollupFunnelFormViews(db, now));
+    expect(again.rowsWritten).toBe(0);
+    const plan = await planOf((db) => rollupFunnelFormViews(db, now), 'capture_form_daily');
+    expect(plan).toMatch(/SEARCH d USING INDEX \S+ \(form_id=\? AND day=\?\)/);
+    expect(plan).not.toContain('SCAN d');
   });
 
   it('adds visits with source and UTM tags from the landing page', async () => {

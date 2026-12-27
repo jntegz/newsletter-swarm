@@ -21,6 +21,7 @@ import {
   nextIp,
   seedChannel,
   sessionCookie,
+  turnstileScript,
   uniqueEmail,
   type SeededChannel,
 } from './helpers';
@@ -221,6 +222,14 @@ describe('product pages', () => {
     expect(html).toContain('A &lt;b&gt;useful&lt;/b&gt; guide.');
     expect(html).toContain('$9');
     expect(res.headers.get('content-security-policy')).toContain('checkout.stripe.com');
+  });
+
+  it('load the bot check by the page’s nonce, so it runs beside owner code', async () => {
+    const ch = await seedShop();
+    const { tag, nonce } = await turnstileScript(
+      await call(site, `${ch.origin}/goods/field-guide`),
+    );
+    expect(tag).toContain(`nonce="${nonce}"`);
   });
 
   it('do not show a draft, or sell one', async () => {

@@ -8,7 +8,7 @@ import type { FlagValues } from '@swarm/flags';
 import type { SiteContext } from '../context';
 import {
   mediaMap,
-  publishedPages,
+  pageLinks,
   sections,
   siteCodeFor,
   siteFlags,
@@ -68,8 +68,8 @@ export async function loadChrome(c: SiteContext): Promise<Chrome> {
   const [flags, logoMedia, pages, form] = await Promise.all([
     siteFlags(c),
     logoId ? mediaMap(env, channel.workspaceId, [logoId]) : Promise.resolve(null),
-    publishedPages(env, channel.id),
-    siteForm(env, channel),
+    pageLinks(env, channel.id, 'menu'),
+    siteForm(c),
   ]);
   const [prompts, code, design] = await Promise.all([
     flags.smart_prompts ? sitePrompts(env, channel) : Promise.resolve([]),
@@ -95,9 +95,7 @@ export async function loadChrome(c: SiteContext): Promise<Chrome> {
   if (nav.length === 0) {
     nav.push({ label: 'Archive', href: '/archive' }, { label: 'About', href: '/about' });
   }
-  for (const page of pages) {
-    if (page.inNav) nav.push({ label: page.title, href: `/${page.slug}` });
-  }
+  for (const page of pages) nav.push({ label: page.title, href: `/${page.slug}` });
   if (flags.site_sections) {
     for (const section of await sections(env, channel.id)) {
       nav.push({ label: section.name, href: `/s/${section.slug}` });
@@ -282,12 +280,16 @@ ${ownerCode ? consentMarkup(ownerCode, nonce, env) : ''}${players.length ? `\n${
 </html>`;
 }
 
+interface SendOptions {
+  status?: 200 | 404;
+  cache?: Cacheability;
+  tags?: string[];
+  /** Nothing on the page changes by itself or without a cache_version bump (render/html.ts). */
+  steady?: boolean;
+}
+
 /** Sends a rendered page with the right content type and cache headers. */
-export function sendPage(
-  c: SiteContext,
-  html: string,
-  options: { status?: 200 | 404; cache?: Cacheability; tags?: string[] } = {},
-): Response {
+export function sendPage(c: SiteContext, html: string, options: SendOptions = {}): Response {
   // Decided per page, not by path: the owner's code stays off some pages of the same path. A route-set
   // CSP is kept on a cache hit, with this request's nonce swapped in.
   const ownerCode = c.get('ownerCode') === true;
@@ -303,7 +305,11 @@ export function sendPage(
         }
       : {};
   return c.html(html, options.status ?? 200, {
-    ...cacheHeaders(c, options.cache ?? 'public', options.tags),
+    ...cacheHeaders(c, options.cache ?? 'public', options.tags, options.steady),
+    // An address can get its page any moment, so a cache in front forgets there was none sooner.
+    ...(options.status === 404 && options.cache !== 'private'
+      ? { 'cache-control': 'public, max-age=0, s-maxage=60' }
+      : {}),
     ...csp,
     'content-type': 'text/html; charset=utf-8',
   });
@@ -313,7 +319,7 @@ export function sendPage(
 export async function page(
   c: SiteContext,
   input: PageInput,
-  options: { status?: 200 | 404; cache?: Cacheability; tags?: string[] } = {},
+  options: SendOptions = {},
 ): Promise<Response> {
   const chrome = await loadChrome(c);
   return sendPage(c, renderPage(c, chrome, input), options);

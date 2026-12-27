@@ -28,7 +28,7 @@ import { useCreateWebhook, useUpdateWebhook, webhookEndpointsQuery } from '../ap
 import * as Icon from '../icons';
 import { useSession } from '../session';
 import { formatDateTime } from './common';
-import { formError, useStepUp } from './StepUp';
+import { ActionError, formError, useStepUp } from './StepUp';
 
 export const EVENT_LABEL: Record<WebhookEventType, string> = {
   'member.created': 'A subscriber was added',
@@ -374,7 +374,7 @@ function EndpointForm({
               {events.length ? `${events.length} selected` : 'Pick at least one event.'}
             </p>
           </div>
-          {error && !error.details.length && <ErrorNotice message={error.message} />}
+          <ActionError form error={error} />
         </form>
       </Dialog>
       {stepUp}

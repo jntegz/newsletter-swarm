@@ -49,7 +49,6 @@ async function enableFlag(key: string, workspaceId: string): Promise<void> {
     .bind(newId('featureFlag'), key, workspaceId)
     .run();
   // Flags are cached in KV for a minute.
-  await env.CACHE.delete(`flags:v1:${workspaceId}:-`);
 }
 
 const key = async (scopes: ApiScope[], extra: Record<string, unknown> = {}) =>
@@ -944,6 +943,29 @@ describe('approvals', () => {
     );
     expect(done.status).toBe('failed');
     expect(done.credential.label).toBe('Sync tool');
+    expect(await memberExists(memberId)).toBe(true);
+  });
+
+  it('a held call fails once the admin behind its key is no longer one', async () => {
+    const colleague = await seatAs(ws.workspaceId, 'admin');
+    const key = await createKey(
+      { ...colleague, workspaceId: ws.workspaceId },
+      { scopes: ['members:write', 'channels:read'] },
+    );
+    const memberId = await createMemberV2(token);
+    const held = await rpc(await callTool(key.secret, 'delete_member', { channelId, memberId }));
+    const approvalId = (held.result?.structuredContent as { approvalId: string }).approvalId;
+    await env.DB.prepare(
+      "UPDATE seats SET role = 'editor' WHERE workspace_id = ?1 AND operator_id = ?2",
+    )
+      .bind(ws.workspaceId, colleague.me.operator.id)
+      .run();
+    // The key itself is refused now, so what it asked for is too.
+    expect((await callTool(key.secret, 'list_channels', {})).status).toBe(401);
+    const done = await data<AgentApproval>(
+      await call('POST', `${approvals(ws)}/${approvalId}/approve`, { cookie: ws.cookie }),
+    );
+    expect(done.status).toBe('failed');
     expect(await memberExists(memberId)).toBe(true);
   });
 });

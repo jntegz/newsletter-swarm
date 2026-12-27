@@ -140,7 +140,7 @@ A segment is a group of subscribers defined by rules, such as "has the tag Lisbo
 6. Watch **Who matches now**. It shows how many subscribers match the rule as it stands, saved or not, and up to 25 of them.
 7. Press **Create segment**.
 
-The segment's page has two tabs, **Rule** and **Subscribers**. Its status is **Ready** when the count is up to date. After subscriber data changes it can briefly show **Pending** while Swarm counts again; segments are also recounted regularly, so rules about "the last 30 days" stay current. **Refresh now** recounts on the spot.
+The segment's page has two tabs, **Rule** and **Subscribers**. Its status is **Ready** when the count is up to date. After subscriber data changes it shows **Pending** for up to about 5 minutes, so that a run of changes is counted once; a segment that a live automation uses is counted within about half a minute. A send always works out who matches at that moment, whatever the page shows. Segments are also recounted regularly, so rules about "the last 30 days" stay current. When the segment is **Ready**, **Refresh now** recounts on the spot.
 
 ### Use a segment
 
@@ -297,7 +297,7 @@ On **Sending & delivery**, the **Inactive readers** section can unsubscribe them
 
 Only readers who have been sent at least 5 emails with an open pixel during the whole period are considered, so a new subscriber is never removed for being quiet.
 
-Nobody is removed without warning. When a reader first qualifies, Swarm emails them that they will be unsubscribed in 14 days, with a **Keep me subscribed** button on their subscriber settings page. One click keeps them, and the period starts again from then. If they do nothing and still show no opens or clicks, they are unsubscribed after the 14 days. The reason recorded on the subscriber says it was automatic, which rule it used and what it saw, and their subscriber settings page tells them why and offers **Join again**. People removed this way are unsubscribed, not blocked.
+Nobody is removed without warning. When a reader first qualifies, Swarm emails them that they will be unsubscribed in 14 days, with a **Keep me subscribed** button on their subscriber settings page. One click keeps them, and the period starts again from then. If they do nothing and still show no opens or clicks, they are unsubscribed after the 14 days. Swarm goes through the list once a day, from 14:00 UTC. The reason recorded on the subscriber says it was automatic, which rule it used and what it saw, and their subscriber settings page tells them why and offers **Join again**. People removed this way are unsubscribed, not blocked.
 
 The period is measured from each reader's own emails over the whole time you chose, not from the 90-day engagement score. That needs the email history to go back that far: if your workspace keeps less engagement history than the period (**Settings > Privacy > Engagement history**, for example 6 months of history with **After 1 year**), the cleanup does nothing until you keep more history or choose a shorter period, and the section says so. With the default 13 months of history, **After 2 years** waits. The cleanup never reads email history older than what the workspace keeps, so it stays within the period you told your readers.
 

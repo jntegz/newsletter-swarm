@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
+  addAuthenticatorApp,
   createPublication,
   expectAccessible,
   expectPostSaved,
@@ -46,6 +47,8 @@ test('an operator connects Stripe, sells a Membership level and sees a reader bu
   ).toBeVisible();
   await expectAccessible(page);
 
+  // Where the money goes needs a fresh second-factor check.
+  await addAuthenticatorApp(page);
   // Settings → Payments: connect (the dev Connect URL returns through the callback at once).
   await page.getByRole('link', { name: 'Connect Stripe' }).click();
   await expect(page).toHaveURL(/\/settings\/payments\?channel=ch_/);

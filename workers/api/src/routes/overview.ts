@@ -1,5 +1,5 @@
 // The dashboard's Overview: Member growth and the latest Broadcasts with their opens and clicks,
-// in two reads instead of one stats request per Broadcast.
+// in three reads instead of one stats request per Broadcast.
 import { createRoute } from '@hono/zod-openapi';
 import { all, first, toIso } from '@swarm/db';
 import {
@@ -38,7 +38,7 @@ overview.openapi(
     const db = env(c).DB;
     const since = Date.now() - 30 * DAY;
 
-    const members = await first<{ active: number; joined: number; left: number }>(
+    const readMembers = first<{ active: number; joined: number; left: number }>(
       db,
       `SELECT coalesce(sum(status = 'active'), 0) AS active,
               coalesce(sum(created_at >= ?2), 0) AS joined,
@@ -48,7 +48,7 @@ overview.openapi(
       since,
     );
 
-    const rows = await all<{
+    const readSends = all<{
       id: string;
       dispatch_id: string;
       subject: string;
@@ -64,6 +64,7 @@ overview.openapi(
         ORDER BY created_at DESC LIMIT ${OVERVIEW_BROADCASTS}`,
       channelId,
     );
+    const [members, rows] = await Promise.all([readMembers, readSends]);
     const ids = rows.map((row) => row.id);
     const totals = ids.length
       ? await all<SendTotals & { broadcast_id: string }>(

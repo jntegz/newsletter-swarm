@@ -5,7 +5,15 @@ import { signToken } from '@swarm/tokens';
 import { describe, expect, it } from 'vitest';
 import { cutoff, legacyKeys, testLinks } from './links';
 import { createSite, mountSite } from '../src/index';
-import { BROWSER_UA, call, nextIp, seedChannel, uniqueEmail, type SeededChannel } from './helpers';
+import {
+  BROWSER_UA,
+  call,
+  nextIp,
+  seedChannel,
+  turnstileScript,
+  uniqueEmail,
+  type SeededChannel,
+} from './helpers';
 import { turnstile } from './turnstile';
 
 const hex = () => crypto.randomUUID().replace(/-/g, '');
@@ -159,6 +167,12 @@ describe('the sponsor page', () => {
     expect(html).toContain('Reach our readers');
     expect(html).toContain('$250');
     expect(res.headers.get('content-security-policy')).toContain('challenges.cloudflare.com');
+  });
+
+  it('loads the bot check by the page’s nonce, so it runs beside owner code', async () => {
+    const ch = await seedSponsor();
+    const { tag, nonce } = await turnstileScript(await call(site, `${ch.origin}/sponsor`));
+    expect(tag).toContain(`nonce="${nonce}"`);
   });
 
   it('takes a request, which runs nothing until accepted', async () => {

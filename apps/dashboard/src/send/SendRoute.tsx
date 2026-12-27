@@ -93,7 +93,7 @@ export function SendRoute({
   const { me } = useSession();
   const navigate = useNavigate();
   const scheduled = dispatch.status === 'scheduled';
-  // Runs all along: every save invalidates it, so it follows the autosave.
+  // Runs all along and follows the autosave, a few seconds behind while someone types.
   const preflight = useQuery(preflightQuery(dispatch.id));
   const names = useCircleNames(dispatch.channelId);
   const rosterNames = useRosterNames(dispatch.channelId);

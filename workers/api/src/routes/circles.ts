@@ -19,7 +19,6 @@ import {
   type SeatRole,
 } from '@swarm/domain';
 import {
-  CIRCLE_STUCK_AFTER_MS,
   CircleRuleError,
   checkCircleRuleRefs,
   compileCircle,
@@ -372,30 +371,19 @@ circles.openapi(
   async (c) => {
     const { circleId } = c.req.valid('param');
     await requireCircle(c, circleId, 'author');
-    // Already pending means a refresh is queued; another would only repeat it. Pending past the
-    // stuck window means its message was lost: queue it again now, and clear the lost-refresh
-    // count, whose backoff would keep the cron waiting for hours after the cause was fixed.
-    const now = Date.now();
+    // Queued now, also when it is already pending: the refresh after a change waits a few minutes
+    // for more changes, and one whose message was lost would wait for the cron. Clears the
+    // lost-refresh count, whose backoff would keep the cron waiting after the cause was fixed.
     const row = await first<CircleRow>(
       env(c).DB,
       `UPDATE circles SET status = 'pending', updated_at = ?1, refresh_failures = 0
-        WHERE id = ?2 AND deleted_at IS NULL AND (status <> 'pending' OR updated_at < ?1 - ?3)
-        RETURNING *`,
-      now,
-      circleId,
-      CIRCLE_STUCK_AFTER_MS,
-    );
-    if (row) {
-      await enqueueRefresh(c, circleId, row.generation);
-      return c.json({ data: toCircle(row) }, 202);
-    }
-    const pending = await first<CircleRow>(
-      env(c).DB,
-      'SELECT * FROM circles WHERE id = ?1 AND deleted_at IS NULL',
+        WHERE id = ?2 AND deleted_at IS NULL RETURNING *`,
+      Date.now(),
       circleId,
     );
-    if (!pending) throw new ApiError('not_found', 'Segment not found.');
-    return c.json({ data: toCircle(pending) }, 202);
+    if (!row) throw new ApiError('not_found', 'Segment not found.');
+    await enqueueRefresh(c, circleId, row.generation);
+    return c.json({ data: toCircle(row) }, 202);
   },
 );
 

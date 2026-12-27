@@ -182,6 +182,15 @@ describe('the install in the browser setup', () => {
       _headers: expect.stringContaining('X-Frame-Options'),
     });
     expect(transport.scripts.get('swarm-realtime')?.tag).toBe('v4');
+    // The api runs near the database, and the site stays near its readers.
+    expect(transport.scripts.get('swarm-api')?.metadata.placement).toEqual({ mode: 'smart' });
+    expect(transport.scripts.get('swarm-site')?.metadata.placement).toBeUndefined();
+    // Cloudflare keeps no request addresses of the Workers whose links are signed.
+    for (const worker of ['track', 'capture', 'site', 'events']) {
+      expect(transport.scripts.get(`swarm-${worker}`)?.metadata.observability).toMatchObject({
+        logs: { enabled: true, invocation_logs: false },
+      });
+    }
   });
 
   it('signs links the way the release it installs does, not the way this build would', async () => {

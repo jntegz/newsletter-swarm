@@ -189,3 +189,37 @@ export async function seedFeedAdmin(workspaceId: string, role = 'admin'): Promis
   ]);
   return operatorId;
 }
+
+/** env.DB that records the SQL prepared on it. */
+export function recordingDb(): { db: D1Database; prepared: string[] } {
+  const prepared: string[] = [];
+  const db = new Proxy(env.DB, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (key === 'prepare') {
+        return (sql: string) => {
+          prepared.push(sql);
+          return target.prepare(sql);
+        };
+      }
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { db, prepared };
+}
+
+/** The query plan of the statement `work` runs that contains `marker`, one step per line. */
+export async function planOf(
+  work: (db: D1Database) => Promise<unknown>,
+  marker: string,
+): Promise<string> {
+  const { db, prepared } = recordingDb();
+  await work(db);
+  const sql = prepared.find((s) => s.includes(marker));
+  if (!sql) throw new Error(`No statement with ${marker} ran.`);
+  const params = Math.max(0, ...[...sql.matchAll(/\?(\d+)/g)].map((m) => Number(m[1])));
+  const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+    .bind(...Array<null>(params).fill(null))
+    .all<{ detail: string }>();
+  return results.map((row) => row.detail).join('\n');
+}

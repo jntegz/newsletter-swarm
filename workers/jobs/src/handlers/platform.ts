@@ -4,9 +4,10 @@
 // audit log keeps its hash chain verifiable through an anchor; see pruneAuditEvents in @swarm/db.
 // OAuth for MCP (Phase 8): cached Client ID Metadata Documents long past expiry, and the app rows
 // of metadata document clients that no longer have a live grant (docs/oauth.md).
+// Mail: the per-day Direct Send counts and the provider webhook ids nothing looks at any more.
 import { all, first, pruneAuditEvents, run, verifyAuditChainStep } from '@swarm/db';
 import { CLIENT_METADATA_LIMITS, IDEMPOTENCY_TTL_HOURS, PLANS, PLAN_LIMITS } from '@swarm/domain';
-import { MONTH_MS, auditRetentionMs, verifyAgentLogStep } from '@swarm/engine';
+import { MONTH_MS, auditRetentionMs, utcDay, verifyAgentLogStep } from '@swarm/engine';
 import { createLogger } from '@swarm/runtime';
 import type { JobsEnv } from '../env';
 
@@ -14,6 +15,10 @@ const log = createLogger({ service: 'jobs' });
 const DAY_MS = 86_400_000;
 /** Workspaces pruned per plan per run; the rest follow the next day. */
 const WORKSPACES_PER_RUN = 50;
+/** Webhook ids deleted per statement: a day of a large list's events is too many for one. */
+const WEBHOOK_IDS_BATCH = 10_000;
+/** Statements of that per run, so the rest of the daily cron keeps its share of the queries. */
+const WEBHOOK_ID_BATCHES = 200;
 
 export async function maintainPlatform(env: JobsEnv, now: number): Promise<void> {
   const keys = await run(
@@ -47,11 +52,38 @@ export async function maintainPlatform(env: JobsEnv, now: number): Promise<void>
     }
   }
   const oauth = await pruneMetadataClients(env.DB, now);
+  const mail = await pruneMailCounters(env.DB, now);
   log.info('platform housekeeping', {
     idempotencyKeys: keys.meta.changes,
     auditEvents: audit,
     ...oauth,
+    ...mail,
   });
+}
+
+/**
+ * Drops the Direct Send counts of days before yesterday (only today's is checked against a limit;
+ * yesterday's stays for a request that started before midnight), and the ids of provider webhooks
+ * that are past the time in which the same request could be sent again.
+ */
+export async function pruneMailCounters(
+  db: D1Database,
+  now: number,
+): Promise<{ directSendDays: number; webhookIds: number }> {
+  const days = await run(db, 'DELETE FROM direct_send_days WHERE day < ?1', utcDay(now - DAY_MS));
+  let webhookIds = 0;
+  for (let batch = 0; batch < WEBHOOK_ID_BATCHES; batch++) {
+    const deleted = await run(
+      db,
+      `DELETE FROM svix_webhook_ids WHERE id IN (
+         SELECT id FROM svix_webhook_ids WHERE expires_at < ?1 LIMIT ?2)`,
+      now,
+      WEBHOOK_IDS_BATCH,
+    );
+    webhookIds += deleted.meta.changes;
+    if (deleted.meta.changes < WEBHOOK_IDS_BATCH) break;
+  }
+  return { directSendDays: days.meta.changes, webhookIds };
 }
 
 /**

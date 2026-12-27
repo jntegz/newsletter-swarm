@@ -1,10 +1,17 @@
 // OAuth consent for a Client ID Metadata Document client (an MCP client that names itself with
 // the https URL of a JSON document, docs/oauth.md): the consent page marks it "Unverified app"
 // with the host that describes it and warns about a redirect to this computer; allowing it sends
-// the browser back with a code. The api worker would fetch the document from the internet, so
+// the browser back with a code, after a fresh second-factor check. The api worker would fetch the document from the internet, so
 // this story puts a fresh copy in its document cache instead. axe runs on the consent page.
 import { expect, test } from '@playwright/test';
-import { expectAccessible, localSql, signIn } from './helpers';
+import {
+  addAuthenticatorApp,
+  ageSecondFactorCheck,
+  expectAccessible,
+  localSql,
+  signIn,
+  totpCode,
+} from './helpers';
 
 const REDIRECT = 'http://127.0.0.1:33418/callback';
 
@@ -12,6 +19,7 @@ test('an operator sees an unverified metadata-document client on the consent pag
   page,
   request,
 }) => {
+  test.setTimeout(120_000);
   const stamp = Date.now();
   const host = `agent-${stamp.toString(36)}.example`;
   const clientId = `https://${host}/oauth/client.json`;
@@ -20,7 +28,8 @@ test('an operator sees an unverified metadata-document client on the consent pag
   );
 
   await page.goto('/');
-  await signIn(page, request, `oauth-${stamp}@example.com`);
+  const email = `oauth-${stamp}@example.com`;
+  await signIn(page, request, email);
   const params = new URLSearchParams({
     client_id: clientId,
     // A loopback redirect matches on any port (RFC 8252), since native clients pick one each time.
@@ -65,7 +74,21 @@ test('an operator sees an unverified metadata-document client on the consent pag
       body: '<!doctype html><title>Agent Desk</title><p>Connected.</p>',
     }),
   );
+  // An operator with no second factor can't allow it, and is told where to add one.
   await page.getByRole('button', { name: 'Allow' }).click();
+  await expect(page.getByText('Add a second factor first')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open security settings' })).toBeVisible();
+  await expectAccessible(page);
+
+  // Nor one whose last check is too old, until they confirm. Adding the app used this step's code.
+  const secret = await addAuthenticatorApp(page);
+  ageSecondFactorCheck(email);
+  await page.reload();
+  await page.getByRole('button', { name: 'Allow' }).click();
+  const stepUp = page.getByRole('dialog', { name: 'Confirm it is you' });
+  await expect(stepUp).toBeVisible();
+  await stepUp.getByLabel('6-digit code').fill(totpCode(secret, 1));
+  await stepUp.getByRole('button', { name: 'Confirm' }).click();
   await page.waitForURL(/^http:\/\/127\.0\.0\.1:40123\/callback\?/);
   const back = new URL(page.url());
   expect(back.searchParams.get('state')).toBe(`s${stamp}`);

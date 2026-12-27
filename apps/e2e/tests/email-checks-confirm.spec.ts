@@ -4,7 +4,7 @@
 // (DEBOUNCE_API_KEY=dev, set for the e2e workers in local/worker.mjs): it answers without the
 // network, and "Deliverable" for an ordinary address.
 import { expect, test } from '@playwright/test';
-import { enableWorkspaceFlag, expectAccessible, forgetCached, localSql, signIn } from './helpers';
+import { enableWorkspaceFlag, expectAccessible, localSql, signIn } from './helpers';
 import { api, linkIn, nextMail, ownCaptureClient, workspaceOf } from './subscriber-links';
 
 const HOST = 'http://localhost:4597';
@@ -32,7 +32,6 @@ test('a double opt-in signup is checked with DeBounce only after the person conf
   localSql(
     `INSERT INTO email_check_workspaces (workspace_id, created_at) VALUES ('${workspaceId}', ${Date.now()})`,
   );
-  forgetCached(`flags:v1:${workspaceId}:-`);
   const channel = await api<{ id: string }>(
     page,
     'POST',

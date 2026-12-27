@@ -393,14 +393,14 @@ export function arrangeFeatures(features: readonly InstanceFeature[]): FeatureGr
   return groups.filter((group) => group.rows.length > 0);
 }
 
-// Two caches: flags for 60 seconds (packages/flags), then website pages for 5 minutes on top
+// Two caches: flags for 30 seconds (packages/flags), then website pages for 5 minutes on top
 // (workers/site/src/render/html.ts), so a page stored just before the change shows it last.
 export const FEATURES_INTRO =
-  'Turn parts of Swarm on or off for everyone using it. A change can take up to a minute to reach everyone, and up to six minutes on website pages that are already stored.';
+  'Turn parts of Swarm on or off for everyone using it. A change can take up to 30 seconds to reach everyone, and up to six minutes on website pages that are already stored.';
 
 export const FEATURE_SAVING = 'Saving…';
 export const FEATURE_SAVED =
-  'Saved. This can take up to a minute to reach everyone, or up to six on website pages.';
+  'Saved. This can take up to 30 seconds to reach everyone, or up to six minutes on website pages.';
 
 /** Says what happened and what to do, and that the switch is back where it was. */
 export function featureSaveError(enabled: boolean, message: string): string {

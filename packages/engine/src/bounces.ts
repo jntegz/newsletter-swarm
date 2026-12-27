@@ -512,15 +512,15 @@ const isPaid = async (db: D1Database, workspaceId: string, email: string, now: n
  * A delivered email starts the soft streak again, and lets go of a hold that only soft bounces
  * made: the mailbox works again.
  */
-export async function recordDelivered(
+export function deliveredStatement(
   db: D1Database,
   workspaceId: string,
   email: string,
   now: number,
-): Promise<void> {
-  await run(
-    db,
-    `UPDATE bounce_states SET soft_streak = 0, streak_sent_at = NULL, updated_at = ?3,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE bounce_states SET soft_streak = 0, streak_sent_at = NULL, updated_at = ?3,
             held_at = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_at END,
             hold_notice = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE hold_notice END,
             held_counted = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_counted END,
@@ -528,10 +528,8 @@ export async function recordDelivered(
             held_rule = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_rule END
       WHERE workspace_id = ?1 AND email = ?2
         AND (soft_streak > 0 OR held_rule IN ('soft_streak', 'soft_window'))`,
-    workspaceId,
-    email.toLowerCase(),
-    now,
-  );
+    )
+    .bind(workspaceId, email.toLowerCase(), now);
 }
 
 // ---- Preview and applying to past bounces --------------------------------------------------

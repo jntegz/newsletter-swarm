@@ -38,6 +38,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 import { api } from './client';
+import { waitingInterval } from './polling';
 import { isFeatureDisabled } from './site';
 import { sendKeys } from './send';
 
@@ -256,8 +257,11 @@ export const flowRunQuery = (id: string, runId: string) =>
   queryOptions({
     queryKey: flowKeys.run(id, runId),
     queryFn: ({ signal }) => api.get<FlowRunDetail>(`/api/v1/flows/${id}/runs/${runId}`, signal),
-    refetchInterval: (query) =>
-      query.state.data && ['running', 'waiting'].includes(query.state.data.status) ? 4000 : false,
+    refetchInterval: ({ state: { data } }) => {
+      if (data?.status === 'running') return 4000;
+      // Waiting for its next step's time, or held for a sending limit: days, often.
+      return data?.status === 'waiting' ? waitingInterval(data.nextAt) : false;
+    },
   });
 
 export function useTestRun(flowId: string) {

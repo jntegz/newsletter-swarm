@@ -25,7 +25,16 @@ import { newEd25519Secret, parseKeyring, signToken } from '@swarm/tokens';
 import { describe, expect, it } from 'vitest';
 import { ApiEnvSchema } from '../src/env';
 import { useStripeForTests } from '../src/lib/levels';
-import { call, createChannel, json, seatAs, signIn, uniqueEmail, type Session } from './helpers';
+import {
+  call,
+  createChannel,
+  freshFactor,
+  json,
+  seatAs,
+  signIn as signInPlain,
+  uniqueEmail,
+  type Session,
+} from './helpers';
 import { legacyKeys, testLinks } from './links';
 
 const DAY = 86_400_000;
@@ -175,6 +184,9 @@ async function level(channelId: string, name: string, stripePriceId: string) {
   ]);
   return { levelId, priceId };
 }
+
+/** Signed in with a second factor just proved: payment accounts need one (step-up.test.ts). */
+const signIn = async () => freshFactor(await signInPlain());
 
 async function shop(): Promise<Shop> {
   const session = await signIn();
@@ -2026,7 +2038,7 @@ describe('Settings → Payments', () => {
   it('an operator who lost the admin role before the callback is refused', async () => {
     const owner = await signIn();
     const channel = await createChannel(owner);
-    const admin = await seatAs(owner.workspaceId, 'admin');
+    const admin = await freshFactor(await seatAs(owner.workspaceId, 'admin'));
     const state = await startConnect(admin, channel.id);
     await env.DB.prepare(`UPDATE seats SET role = 'editor' WHERE operator_id = ?1`)
       .bind(admin.me.operator.id)

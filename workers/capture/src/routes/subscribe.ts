@@ -48,14 +48,14 @@ import {
   type SubmittedField,
   VAULT_HELD_KEY,
 } from '@swarm/engine';
-import { retryWhileBusy } from '@swarm/db';
+import { retryRead, retryWhileBusy } from '@swarm/db';
 import { createLogger } from '@swarm/runtime';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import {
   audienceDeps,
+  callerKey,
   channelFlag,
-  clientIp,
   env,
   later,
   refreshCircles,
@@ -448,18 +448,17 @@ export function subscribeRoutes(app: Hono<AppEnv>): void {
     if (!form) return refuse(new Refusal(404, 'not_found', 'This form is not available.'));
 
     try {
-      const wait = await rateLimit(e, [
-        [clientIp(c), 'subscribeIp'],
-        [form.id, 'subscribeForm'],
-      ]);
-      if (wait) {
+      const limited = async (key: string, limit: 'subscribeIp' | 'subscribeForm') => {
+        const wait = await rateLimit(e, [[key, limit]]);
+        if (!wait) return;
         c.header('retry-after', String(wait));
         throw new Refusal(
           429,
           'rate_limited',
           'Too many attempts. Wait a few minutes, then try again.',
         );
-      }
+      };
+      await limited(callerKey(c), 'subscribeIp');
 
       let input: Submission;
       let values: Record<string, string | string[]> = {};
@@ -558,6 +557,7 @@ export function subscribeRoutes(app: Hono<AppEnv>): void {
         }
         throw new Refusal(403, 'forbidden', 'We could not check that you are a person. Try again.');
       }
+      await limited(form.id, 'subscribeForm');
 
       const { email, fields } = await validate(e, form, input, joinOrigin !== null);
       // What the server checked itself, apart from what the submission says about where it was:
@@ -663,13 +663,15 @@ export function subscribeRoutes(app: Hono<AppEnv>): void {
         sealed = result.value;
       }
       const answer = await successFor(e, form, email, memberId, joinOrigin);
-      // The visitor has their answer by now, so a busy database must not lose the sign-up. Running
-      // it again is safe: it finds the address it may already have added.
+      // The visitor has their answer by now, so a busy database or a lost connection must not lose
+      // the sign-up. Running it again is safe even when the lost try went through, because every
+      // try has the same Member id and time (the header of subscribe in @swarm/engine).
+      const now = Date.now();
       later(
         c,
-        retryWhileBusy(() =>
+        retryRead(() =>
           subscribe(
-            { ...audienceDeps(e), sealSignup: async () => sealed },
+            { ...audienceDeps(e), sealSignup: async () => sealed, now: () => now },
             {
               channelId: form.channelId,
               workspaceId: form.workspaceId,
@@ -699,6 +701,12 @@ export function subscribeRoutes(app: Hono<AppEnv>): void {
           ),
         ).then(async (result) => {
           log.info('capture form submission', { formId: form.id, outcome: result.outcome });
+          if (result.mailError) {
+            log.error('confirmation not sent; the cron tries again', {
+              formId: form.id,
+              error: result.mailError,
+            });
+          }
           // The check's result is kept only for someone on the list; a tag only for a new Member.
           if (check && result.memberId) {
             const created =

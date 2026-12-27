@@ -139,7 +139,6 @@ describe('linked snippets in a post', () => {
     await env.DB.prepare(`DELETE FROM feature_flags WHERE key = 'snippets' AND scope_id = ?1`)
       .bind(id)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${id}`);
 
     expect(await errorCode(await newPost(id, doc(link(saved.id))))).toBe('feature_disabled');
     expect(await errorCode(await change(id, saved.id, doc(para('New'))))).toBe('feature_disabled');
@@ -189,7 +188,6 @@ describe('what a snippet may hold', () => {
     await env.DB.prepare(`DELETE FROM feature_flags WHERE key = 'raw_html_mode' AND scope_id = ?1`)
       .bind(on)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${on}`);
     const result = await check(linked.id);
     expect(result.checks.find((c) => c.key === 'content')?.ok).toBe(false);
   });
@@ -202,7 +200,6 @@ describe('what a snippet may hold', () => {
     )
       .bind(id)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${id}`);
 
     expect(await errorCode(await newSnippet(id, doc(para('Inbox', 'email'))))).toBe(
       'feature_disabled',

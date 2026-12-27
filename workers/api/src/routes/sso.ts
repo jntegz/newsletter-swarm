@@ -58,12 +58,7 @@ import { errors, idParam, jsonBody, noContent, ok } from '../lib/openapi';
 import { mailer } from '../lib/mail';
 import { apiVault, credentialOf } from '../lib/vault';
 import { ssoRefusedMail } from '../lib/security-mail';
-import {
-  createSession,
-  emailSignInRequired,
-  forgetCapturedSessions,
-  revokeConnectionSessions,
-} from '../lib/session';
+import { createSession, emailSignInRequired, revokeConnectionSessions } from '../lib/session';
 import { noticeTeam } from '../lib/team-notice';
 import { recordAccountEvent } from '../lib/account-events';
 
@@ -575,13 +570,6 @@ sso.openapi(
       repointed || (row.status === 'active' && status !== 'active')
         ? await revokeConnectionSessions(e, row.id)
         : 0;
-    // Enforcement is part of the cached session facts: a change applies on the next request.
-    if (
-      status !== row.status ||
-      (input.enforced !== undefined && input.enforced !== !!row.enforced)
-    ) {
-      await forgetCapturedSessions(e, row.id);
-    }
     await audit(c, row.workspace_id, access.auth.operatorId, 'sso.connection_updated', row.id, {
       // Field names only: values (and certainly the secret) stay out of the log.
       changed: Object.keys(input),

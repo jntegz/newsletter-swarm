@@ -5,9 +5,10 @@ import { env } from 'cloudflare:test';
 import { FEED_SYNC_LIMITS, newId } from '@swarm/domain';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseJobsEnv } from '../src/env';
-import { pruneFeeds, useFeedFetchForTests } from '../src/handlers/feeds';
+import { pruneFeeds, runFeedsMinute, useFeedFetchForTests } from '../src/handlers/feeds';
 import { DAILY_CRON, MINUTE_CRON } from '../src/crons';
 import { runScheduled } from '../src/index';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { count, one, seedChannel } from './helpers';
 
 const MINUTE = 60_000;
@@ -26,7 +27,6 @@ async function enableFeedSync(workspaceId: string, channelId: string) {
   )
     .bind(newId('featureFlag'), channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
 }
 
 interface SourceOptions {
@@ -484,6 +484,38 @@ describe('Feed Sync polling', () => {
     expect(busyChecks[0]).toBe('https://busy.example.com/0.xml');
   });
 
+  it('writes nothing for a feed that has to wait, and releases once it may', async () => {
+    const server = feedServer();
+    let now = Date.now();
+    const current = Math.floor((now % (24 * HOUR)) / MINUTE);
+    const quiet = await seedSource({
+      mode: 'send',
+      quiet: [(current + 1440 - 60) % 1440, (current + 60) % 1440],
+    });
+    const capped = await seedSource({ maxPerDay: 1 });
+    await minute(now);
+    server.items = [1, 2, 3, 4];
+    await due(quiet.sourceId);
+    await due(capped.sourceId);
+    await minute((now += MINUTE));
+    expect(await dispatchesOf(capped.channelId)).toHaveLength(1);
+    expect(await dispatchesOf(quiet.channelId)).toHaveLength(0);
+    await env.DB.prepare('UPDATE feed_sources SET next_check_at = ?1')
+      .bind(now + 48 * HOUR)
+      .run();
+
+    const jobsDb = jobs();
+    const cost = await costOf(env.DB, (db) =>
+      runFeedsMinute({ ...jobsDb, DB: db }, now + 2 * MINUTE),
+    );
+    expect(cost.rowsWritten).toBe(0);
+
+    await runFeedsMinute(jobsDb, now + 2 * HOUR);
+    expect(await dispatchesOf(quiet.channelId)).toHaveLength(1);
+    await runFeedsMinute(jobsDb, now + 25 * HOUR);
+    expect(await dispatchesOf(capped.channelId)).toHaveLength(2);
+  });
+
   it('releases a waiting item even when many other sources are held back', async () => {
     // One workspace's send-mode sources each have an item waiting inside their quiet window.
     const now = Date.now();
@@ -527,6 +559,42 @@ describe('Feed Sync polling', () => {
     for (let i = 0; i < 3; i++) await minute(now + i * MINUTE);
     expect((await dispatchesOf(free.channelId)).map((d) => d.subject)).toEqual(['Waiting post']);
     expect(await dispatchesOf(held.channelId)).toHaveLength(0);
+  });
+
+  it('comes to a source behind more held ones than its workspace has turns for', async () => {
+    const now = Date.now();
+    const current = Math.floor((now % (24 * HOUR)) / MINUTE);
+    const { workspaceId, channelId } = await seedChannel();
+    await enableFeedSync(workspaceId, channelId);
+    // In id order, the order in which sources nobody has looked at yet take their turn.
+    const ids = Array.from({ length: 8 }, () => newId('feedSource')).sort();
+    await env.DB.batch(
+      ids.flatMap((id, i) => {
+        const held = i < ids.length - 1;
+        return [
+          env.DB.prepare(
+            `INSERT INTO feed_sources (id, channel_id, url, mode, quiet_start, quiet_end, next_check_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)`,
+          ).bind(
+            id,
+            channelId,
+            `https://turns.example.com/${i}.xml`,
+            held ? 'send' : 'draft',
+            held ? (current + 1440 - 60) % 1440 : null,
+            held ? (current + 60) % 1440 : null,
+            now + 24 * HOUR,
+          ),
+          env.DB.prepare(
+            `INSERT INTO feed_items (id, feed_source_id, key_hash, title, status, created_at, updated_at)
+             VALUES (?1, ?2, 'k', ?3, 'new', 0, 0)`,
+          ).bind(newId('feedItem'), id, held ? 'Held' : 'Last in line'),
+        ];
+      }),
+    );
+    await runFeedsMinute(jobs(), now);
+    expect(await dispatchesOf(channelId)).toHaveLength(0);
+    await runFeedsMinute(jobs(), now + MINUTE);
+    expect((await dispatchesOf(channelId)).map((d) => d.subject)).toEqual(['Last in line']);
   });
 
   it('backs off an error of ours without counting it against the feed or turning it off', async () => {

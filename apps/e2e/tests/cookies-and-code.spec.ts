@@ -1,7 +1,7 @@
 // The cookie popup and an owner's code in a real browser, where the CSP is what decides: nothing
 // loads before a reader agrees, Reject keeps it that way, and Accept lets the tool run.
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { allowSiteCode, enableChannelFlag, signIn } from './helpers';
+import { addAuthenticatorApp, allowSiteCode, enableChannelFlag, signIn } from './helpers';
 
 const SITE_PORT = 8792;
 const DASHBOARD = 'http://localhost:5273';
@@ -166,6 +166,8 @@ test('the bot check on the plans page still runs with an owner’s code on it', 
   );
   enableChannelFlag('site_custom_code', channel.id);
   allowSiteCode(channel.id);
+  // Where the money goes needs a fresh second-factor check.
+  await addAuthenticatorApp(page);
   await page.goto(`/settings/payments?channel=${channel.id}`);
   await page.getByRole('button', { name: 'Connect Stripe' }).click();
   await expect(page).toHaveURL(/connected=1/);

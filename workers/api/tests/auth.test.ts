@@ -216,6 +216,18 @@ describe('QuickPass', () => {
     expect(statuses).toContain(429);
   });
 
+  it('counts the addresses of one IPv6 network as one caller', async () => {
+    const statuses: number[] = [];
+    for (let i = 1; i <= 12; i++) {
+      const res = await call('POST', '/api/v1/auth/quickpass', {
+        body: { email: uniqueEmail(), turnstileToken: 'x' },
+        ip: `2001:db8:9:1::${i}`,
+      });
+      statuses.push(res.status);
+    }
+    expect(statuses).toContain(429);
+  });
+
   it("does not replace a signed-in operator's session with another address's link unless that address is confirmed", async () => {
     const victim = await signIn();
     // Someone asks for a link to their own address and sends it to the signed-in operator.

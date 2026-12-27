@@ -49,9 +49,6 @@ const rowsFor = async (key: string) =>
 const installDefaults = () =>
   applyInstallDefaults(env.DB, { newId: () => newId('featureFlag'), now: Date.now() });
 
-/** What the 60-second expiry does on a real install, for one scope's cached copy. */
-const expireCache = (workspaceId?: string) => env.CACHE.delete(`flags:v1:${workspaceId ?? '-'}:-`);
-
 beforeEach(async () => {
   admin = await signIn();
   await makeAdmin(admin);
@@ -62,7 +59,6 @@ afterEach(async () => {
     env.DB.prepare("DELETE FROM feature_flags WHERE scope = 'platform'"),
     env.DB.prepare('DELETE FROM instance_admins'),
   ]);
-  await expireCache();
 });
 
 describe('who can see and change features', () => {
@@ -224,20 +220,14 @@ describe("the installer's defaults", () => {
 describe("a feature's own gate", () => {
   const directory = () => call('GET', '/api/v1/public/apps', { origin: null });
 
-  it('follows a platform change once the cached copy is gone: the App Directory', async () => {
-    await expireCache();
-    expect((await directory()).status).toBe(404); // Off with no row, and now cached.
+  // Tests read flags fresh. The copy a deployed worker keeps, and for how long: packages/flags/tests.
+  it('follows a platform change: the App Directory', async () => {
+    expect((await directory()).status).toBe(404); // Off with no row.
 
     expect((await put('app_directory', true)).status).toBe(200);
-    // Still the cached answer: this is the "up to a minute" the screen talks about.
-    expect((await directory()).status).toBe(404);
-
-    await expireCache();
     expect((await directory()).status).toBe(200);
 
     expect((await put('app_directory', false)).status).toBe(200);
-    expect((await directory()).status).toBe(200);
-    await expireCache();
     expect((await directory()).status).toBe(404);
   });
 
@@ -245,15 +235,12 @@ describe("a feature's own gate", () => {
     const settings = () =>
       call('GET', `/api/v1/workspaces/${admin.workspaceId}/copilot`, { cookie: admin.cookie });
     await installDefaults();
-    await expireCache(admin.workspaceId);
     expect((await settings()).status).toBe(404); // Copilot starts off.
 
     expect((await put('copilot', true)).status).toBe(200);
-    await expireCache(admin.workspaceId);
     expect((await settings()).status).toBe(200);
 
     expect((await put('copilot', false)).status).toBe(200);
-    await expireCache(admin.workspaceId);
     const refused = await settings();
     expect(refused.status).toBe(404);
     expect((await json<{ error: { code: string } }>(refused)).error.code).toBe('feature_disabled');
@@ -261,7 +248,6 @@ describe("a feature's own gate", () => {
 
   it('reports the same value through /flags', async () => {
     await put('split_tests', true);
-    await expireCache();
     const res = await call('GET', '/api/v1/flags');
     const { data } = await json<{ data: { flags: Record<string, boolean> } }>(res);
     expect(data.flags.split_tests).toBe(true);

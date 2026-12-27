@@ -8,7 +8,7 @@
 // configuration set (SES_DIRECT_CONFIGURATION_SET), so its reputation and event stream stay
 // apart from Broadcasts; the events worker maps provider events back to direct_sends.
 import { z } from '@hono/zod-openapi';
-import { all, first, run, toIso } from '@swarm/db';
+import { all, batch, first, isStoppedBatch, run, toIso } from '@swarm/db';
 import {
   CreateDirectSendSchema,
   DIRECT_SEND_VARIABLE,
@@ -157,6 +157,9 @@ const toSend = (row: DirectSendRow): DirectSend => ({
 
 /** Midnight UTC today: the daily limit's window. */
 export const dayStart = (now: number) => now - (now % 86_400_000);
+
+/** The UTC day a Direct Send counts towards, as direct_send_days stores it. */
+export const sendDay = (now: number) => new Date(now).toISOString().slice(0, 10);
 
 /** `{{ var.name }}` → the send's value (escaped in HTML); unknown names become empty. */
 function fillVariables(input: string, values: Record<string, string>, html: boolean): string {
@@ -357,34 +360,44 @@ sends.openapi(
     const turn = blocked ? null : await sendingTurn(c, input.kind);
     const giveBack = () => turn?.limiter.release(1, turn.at).catch(() => undefined);
 
-    // Recorded and counted against the day's limit in one statement, so concurrent requests
-    // can't both take the last slot.
+    // Counted and recorded in one batch, which the counter stops at the day's limit: concurrent
+    // requests can't both take the last slot, and the earlier sends of the day are never re-read.
     const now = Date.now();
     const id = newId('directSend', now);
     const limit = PLAN_LIMITS[principal.plan].directSendsPerDay;
-    const inserted = await run(
-      db,
-      `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, template_id, dispatch_id, kind, status,
-         error, api_key_id, oauth_grant_id, created_at, updated_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12
-        WHERE (SELECT count(*) FROM direct_sends WHERE workspace_id = ?2 AND created_at >= ?13) < ?14`,
-      id,
-      principal.workspaceId,
-      channelId,
-      member.id,
-      input.templateId ?? null,
-      input.dispatchId ?? null,
-      input.kind,
-      blocked ? 'suppressed' : 'queued',
-      blocked,
-      principal.kind === 'key' ? principal.id : null,
-      principal.kind === 'oauth' ? principal.id : null,
-      now,
-      dayStart(now),
-      limit,
-    );
-    if (!inserted.meta.changes) {
+    try {
+      await batch(db, [
+        db
+          .prepare(
+            `INSERT INTO direct_send_days (workspace_id, day, sends) VALUES (?1, ?2, 1)
+             ON CONFLICT (workspace_id, day) DO UPDATE
+               SET sends = CASE WHEN sends < ?3 THEN sends + 1 END`,
+          )
+          .bind(principal.workspaceId, sendDay(now), limit),
+        db
+          .prepare(
+            `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, template_id, dispatch_id, kind,
+               status, error, api_key_id, oauth_grant_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)`,
+          )
+          .bind(
+            id,
+            principal.workspaceId,
+            channelId,
+            member.id,
+            input.templateId ?? null,
+            input.dispatchId ?? null,
+            input.kind,
+            blocked ? 'suppressed' : 'queued',
+            blocked,
+            principal.kind === 'key' ? principal.id : null,
+            principal.kind === 'oauth' ? principal.id : null,
+            now,
+          ),
+      ]);
+    } catch (error) {
       await giveBack();
+      if (!isStoppedBatch(error, 'direct_send_days.sends')) throw error;
       c.header('retry-after', String(Math.ceil((dayStart(now) + 86_400_000 - now) / 1000)));
       throw new ApiError(
         'rate_limited',

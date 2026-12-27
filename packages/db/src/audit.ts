@@ -1,6 +1,6 @@
 import { newId } from '@swarm/domain';
 import { canonicalJson, sha256Hex } from './crypto';
-import { all, first, isUniqueViolation } from './index';
+import { all, appendToChain, first } from './index';
 
 export interface AuditInput {
   workspaceId: string;
@@ -47,7 +47,7 @@ function eventHash(prevHash: string, row: Omit<AuditRow, 'prev_hash' | 'hash'>):
  * writers race on UNIQUE(workspace_id, seq) and retry.
  */
 export async function appendAudit(db: D1Database, input: AuditInput): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  await appendToChain('audit log', async () => {
     const last = await first<{ seq: number; hash: string }>(
       db,
       'SELECT seq, hash FROM audit_events WHERE workspace_id = ?1 ORDER BY seq DESC LIMIT 1',
@@ -65,34 +65,28 @@ export async function appendAudit(db: D1Database, input: AuditInput): Promise<vo
     };
     const prevHash = last?.hash ?? GENESIS;
     const hash = await eventHash(prevHash, row);
-    try {
-      await db
-        .prepare(
-          `INSERT INTO audit_events (id, workspace_id, seq, actor_operator_id, action, target_type,
+    await db
+      .prepare(
+        `INSERT INTO audit_events (id, workspace_id, seq, actor_operator_id, action, target_type,
              target_id, metadata_json, ip_prefix, created_at, prev_hash, hash)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
-        )
-        .bind(
-          newId('auditEvent'),
-          row.workspace_id,
-          row.seq,
-          row.actor_operator_id,
-          row.action,
-          row.target_type,
-          row.target_id,
-          row.metadata_json,
-          input.ipPrefix ?? null,
-          row.created_at,
-          prevHash,
-          hash,
-        )
-        .run();
-      return;
-    } catch (error) {
-      if (!isUniqueViolation(error)) throw error;
-    }
-  }
-  throw new Error('could not append audit event after 5 attempts');
+      )
+      .bind(
+        newId('auditEvent'),
+        row.workspace_id,
+        row.seq,
+        row.actor_operator_id,
+        row.action,
+        row.target_type,
+        row.target_id,
+        row.metadata_json,
+        input.ipPrefix ?? null,
+        row.created_at,
+        prevHash,
+        hash,
+      )
+      .run();
+  });
 }
 
 /** Where verification starts: the retention anchor (audit_anchors), or the genesis hash. */

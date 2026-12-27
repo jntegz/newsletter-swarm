@@ -61,13 +61,12 @@ async function admin(): Promise<Session> {
 
 const hashOf = (s: Session) => sha256Hex(s.cookie.split('=')[1] as string);
 
-/** Changes the session row and drops its cached copy. */
+/** Changes the session row. */
 async function setSession(s: Session, sql: string, ...values: unknown[]) {
   const hash = await hashOf(s);
   await env.DB.prepare(sql.replace('$hash', `'${hash}'`))
     .bind(...values)
     .run();
-  await env.CACHE.delete(`sess:v2:${hash}`);
 }
 
 const creates = (s: Session) => [

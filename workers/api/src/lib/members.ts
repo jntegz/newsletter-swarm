@@ -1,7 +1,7 @@
 // Member writes and the detail read, shared by the dashboard routes (routes/members.ts) and the
 // public API (v2/members.ts): add, edit (with the member state machine), tags and delete.
 import type { z } from '@hono/zod-openapi';
-import { all, first, isUniqueViolation, run, toIso } from '@swarm/db';
+import { all, batch, first, isStoppedBatch, isUniqueViolation, toIso } from '@swarm/db';
 import type { MemberListQuerySchema } from '@swarm/domain';
 import {
   DEFAULT_PAUSE_DAYS,
@@ -24,7 +24,7 @@ import {
   linksFor,
   mailAdapter,
   memberConsents,
-  recordConsent,
+  consentForNewMemberStatement,
   rememberLeftStatements,
   sendConfirmation,
   channelFields,
@@ -338,6 +338,26 @@ export async function createMember(
       ),
       ...tagStatements(e.DB, id, tagIds, now),
       ...fieldValueStatements(e.DB, id, values, now),
+      // `ticked` is the person adding them vouching that they asked; no wording was shown to the
+      // Member. For an agent's call, `attestedBy` says who asserted it: the credential, and the
+      // operator who approved the call when there was one (`<operator>+<credential>`).
+      consentForNewMemberStatement(
+        e.DB,
+        id,
+        {
+          source,
+          ticked: input.consent === true,
+          mustConfirm: status === 'pending',
+          ...(agent
+            ? {
+                attestedBy: agent.approvedBy
+                  ? `${agent.approvedBy}+${agent.credential}`
+                  : agent.credential,
+              }
+            : {}),
+        },
+        now,
+      ),
     ]);
   } catch (error) {
     if (isUniqueViolation(error)) {
@@ -353,26 +373,6 @@ export async function createMember(
       targetId: id,
       metadata: { channelId, status },
     }),
-  );
-  await recordConsent(
-    e.DB,
-    id,
-    // `ticked` is the person adding them vouching that they asked; no wording was shown to the Member.
-    // For an agent's call, `attestedBy` says who asserted it: the credential, and the operator
-    // who approved the call when there was one (`<operator>+<credential>`).
-    {
-      source,
-      ticked: input.consent === true,
-      mustConfirm: status === 'pending',
-      ...(agent
-        ? {
-            attestedBy: agent.approvedBy
-              ? `${agent.approvedBy}+${agent.credential}`
-              : agent.credential,
-          }
-        : {}),
-    },
-    now,
   );
   if (mustConfirm) {
     // The Member is added whatever happens to this mail; it can be sent again from their page.
@@ -447,7 +447,9 @@ export async function updateMember(
     );
   }
 
-  // Status first: a guarded update, so two teammates racing can't skip the state machine.
+  // Everything is checked before anything is written, and written in one batch at the end: a
+  // refused request changes nothing.
+  const statements: D1PreparedStatement[] = [];
   const target = input.status ?? current.status;
   const pausing = target === 'paused';
   let pausedUntil: number | null = null;
@@ -467,27 +469,21 @@ export async function updateMember(
   if (target !== current.status) {
     const refusal = transitionRefusal(current.status, target);
     if (refusal) throw new ApiError('conflict', refusal);
-    const moved = await first<{ id: string }>(
-      e.DB,
-      `UPDATE members SET status = ?1, updated_at = ?2,
-              paused_until = ?3,
-              unsubscribed_at = CASE WHEN ?1 = 'unsubscribed' THEN ?2 ELSE unsubscribed_at END
-        WHERE id = ?4 AND status = ?5 RETURNING id`,
-      target,
-      now,
-      pausedUntil,
-      memberId,
-      current.status,
+    // Stops the batch when the status isn't what it was, so two teammates racing can't skip the
+    // state machine.
+    statements.push(
+      e.DB.prepare(
+        `UPDATE members SET status = CASE WHEN status = ?5 THEN ?1 END, updated_at = ?2,
+                paused_until = ?3,
+                unsubscribed_at = CASE WHEN ?1 = 'unsubscribed' THEN ?2 ELSE unsubscribed_at END
+          WHERE id = ?4`,
+      ).bind(target, now, pausedUntil, memberId, current.status),
     );
-    if (!moved)
-      throw new ApiError('conflict', 'This subscriber changed meanwhile. Reload and try again.');
   } else if (pausing && (input.pausedUntil !== undefined || input.status !== undefined)) {
-    await run(
-      e.DB,
-      "UPDATE members SET paused_until = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'paused'",
-      pausedUntil,
-      now,
-      memberId,
+    statements.push(
+      e.DB.prepare(
+        "UPDATE members SET paused_until = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'paused'",
+      ).bind(pausedUntil, now, memberId),
     );
   }
 
@@ -501,7 +497,6 @@ export async function updateMember(
       memberId,
     ).catch((error) => fieldInputError(error));
   }
-  const statements: D1PreparedStatement[] = [];
   const sets: string[] = [];
   const params: unknown[] = [];
   const set = (column: string, value: unknown) => {
@@ -566,7 +561,12 @@ export async function updateMember(
   if ((statusMoved && target !== 'unsubscribed') || sets.length) {
     statements.push(webhookEvent('member.updated'));
   }
-  if (statements.length) await e.DB.batch(statements);
+  if (statements.length) {
+    await batch(e.DB, statements).catch((error: unknown) => {
+      if (!isStoppedBatch(error, 'members.status')) throw error;
+      throw new ApiError('conflict', 'This subscriber changed meanwhile. Reload and try again.');
+    });
+  }
 
   await appendAudit(
     e.DB,

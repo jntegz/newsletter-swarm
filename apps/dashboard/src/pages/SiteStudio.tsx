@@ -33,6 +33,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, Outlet } from '@tanstack/react-router';
 import {
   Fragment,
+  Suspense,
   createContext,
   useContext,
   useId,
@@ -62,15 +63,18 @@ import {
 } from '../api/site';
 import { CookiesAndCode } from '../site/CookiesAndCode';
 import { BrandPanel } from '../site/BrandPanel';
-import { ImportArchive } from '../site/ImportArchive';
 import { ChoiceCards, ReadOnlyNote, SaveRow } from '../site/controls';
 import { botAction, moveItem, navLinkProblem, robotsLines, type BotAction } from '../site/helpers';
 import { UnsavedBar } from '../shell/UnsavedBar';
+import { lazyPage } from '../shell/lazyPage';
 import { PageHeader } from './Channels';
 import { Bands, Section, focalStyle, formatDateTime, numberFormat } from './common';
 import { MediaPicker } from './MediaPicker';
 
 const RANK: Record<SeatRole, number> = { viewer: 0, author: 1, editor: 2, admin: 3, owner: 4 };
+
+// Turning old posts into documents takes the post editor's code, which no other tab here needs.
+const ImportArchive = lazyPage(() => import('../site/ImportArchive'), 'ImportArchive');
 
 interface SiteStudioValue {
   channel: Channel;
@@ -426,7 +430,11 @@ export function SiteGeneral() {
 
 export function SiteImport() {
   const { channel } = useSiteStudio();
-  return <ImportArchive channelId={channel.id} admin={RANK[channel.role] >= RANK.admin} />;
+  return (
+    <Suspense fallback={<LoadingRows label="Loading the import" rows={4} />}>
+      <ImportArchive channelId={channel.id} admin={RANK[channel.role] >= RANK.admin} />
+    </Suspense>
+  );
 }
 
 export function SiteCookies() {

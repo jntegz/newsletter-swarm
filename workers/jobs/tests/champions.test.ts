@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { championDeps } from '../src/handlers/champions';
 import { MINUTE_CRON } from '../src/crons';
 import { runScheduled } from '../src/index';
-import { jobsEnv, seedChannel } from './helpers';
+import { jobsEnv, planOf, recordingDb, seedChannel } from './helpers';
 
 const DAY = 86_400_000;
 
@@ -270,6 +270,39 @@ describe('counting referrals', () => {
     await open(workspaceId, channelId, waiting.id, now + HOUR);
     await runScheduled(jobsEnv().env, MINUTE_CRON, now + 2 * HOUR);
     expect((await referral(waiting.id))?.status).toBe('counted');
+  });
+
+  it('reads only pending referrals, and does nothing else when there are none', async () => {
+    const { channelId } = await seedChannel();
+    await env.DB.prepare("UPDATE referrals SET status = 'rejected' WHERE status = 'pending'").run();
+    const idle = recordingDb();
+    expect(await countReferrals({ ...deps(), db: idle.db })).toEqual({
+      held: 0,
+      counted: 0,
+      rejected: 0,
+      awards: 0,
+    });
+    expect(idle.prepared).toHaveLength(1);
+
+    const [champion, friend] = [await member(channelId), await member(channelId)];
+    await env.DB.prepare(
+      `INSERT INTO referrals (id, channel_id, referrer_id, referred_id, status, created_at)
+       VALUES (?1, ?2, ?3, ?4, 'pending', ?5)`,
+    )
+      .bind(newId('referral'), channelId, champion.id, friend.id, Date.now())
+      .run();
+    for (const marker of [
+      'SELECT 1 FROM referrals',
+      "review_reason = 'ip_cluster'",
+      "review_reason = 'unsubscribed'",
+      "'referral_succeeded'",
+      "SET status = 'counted'",
+      "review_reason = 'not_engaged'",
+    ]) {
+      const plan = await planOf((db) => countReferrals({ ...deps(), db }), marker);
+      expect(plan, marker).toMatch(/referrals USING .*INDEX referrals_pending/);
+      expect(plan, marker).not.toMatch(/SCAN referrals(?! USING)/);
+    }
   });
 
   it('holds a cluster from one network and lets an operator approve it', async () => {

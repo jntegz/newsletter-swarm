@@ -42,25 +42,59 @@ export async function runPrivacy(env: JobsEnv, now: number): Promise<void> {
     exports: env.EXPORTS,
     now: () => now,
   };
-  const result = await runPrivacyRequests(deps, now);
-  const outcomes = await sendRequestOutcomeNotices(
-    {
-      ...deps,
-      notices: { mail, from: `notifications@${env.PLATFORM_MAIL_DOMAIN}` },
-      appOrigin: env.APP_ORIGIN,
+  // A notice that can't be sent must not keep the segments of an erased person, or the rows
+  // that hold a sealed address, waiting for as long as it fails.
+  const work = separately();
+  await work.run('data requests', async () => {
+    const result = await runPrivacyRequests(deps, now);
+    if (result.completed.length || result.failed.length) {
+      log.info('privacy requests', { completed: result.completed.length, failed: result.failed });
+    }
+    for (const channelId of result.channelIds) {
+      await work.run('segment refresh', () =>
+        enqueueChannelCircleRefresh(env.DB, jobQueue(env.JOBS_QUEUE), channelId, { now }),
+      );
+    }
+  });
+  await work.run('request outcome notices', async () => {
+    const outcomes = await sendRequestOutcomeNotices(
+      {
+        ...deps,
+        notices: { mail, from: `notifications@${env.PLATFORM_MAIL_DOMAIN}` },
+        appOrigin: env.APP_ORIGIN,
+      },
+      now,
+    );
+    if (outcomes.people || outcomes.admins) log.info('privacy request outcomes', outcomes);
+  });
+  await work.run('request page confirmations', async () => {
+    // A day after they were used or expired (they hold a sealed address).
+    const confirmations = await pruneAddressConfirmations(env.DB, now);
+    if (confirmations) log.info('request page confirmations pruned', { rows: confirmations });
+  });
+  work.done();
+}
+
+/** Runs parts that don't depend on each other: a failure is logged and thrown once all have run. */
+function separately() {
+  const errors: unknown[] = [];
+  return {
+    run: async (part: string, work: () => Promise<unknown>) => {
+      try {
+        await work();
+      } catch (error) {
+        log.error(`${part} failed`, { error: (error as Error)?.message ?? String(error) });
+        errors.push(error);
+      }
     },
-    now,
-  );
-  if (outcomes.people || outcomes.admins) log.info('privacy request outcomes', outcomes);
-  // Request-page confirmations a day after they were used or expired (they hold a sealed address).
-  const confirmations = await pruneAddressConfirmations(env.DB, now);
-  if (confirmations) log.info('request page confirmations pruned', { rows: confirmations });
-  for (const channelId of result.channelIds) {
-    await enqueueChannelCircleRefresh(env.DB, jobQueue(env.JOBS_QUEUE), channelId, { now });
-  }
-  if (result.completed.length || result.failed.length) {
-    log.info('privacy requests', { completed: result.completed.length, failed: result.failed });
-  }
+    done: () => {
+      if (!errors.length) return;
+      throw new AggregateError(
+        errors,
+        errors.map((error) => (error as Error)?.message ?? String(error)).join('; '),
+      );
+    },
+  };
 }
 
 export async function runExportDestinations(
@@ -68,8 +102,11 @@ export async function runExportDestinations(
   now: number,
   fetch: Fetcher = fetcher,
 ): Promise<void> {
-  const purged = await purgeExpiredExports(env.DB, env.EXPORTS, now);
-  if (purged) log.info('privacy exports purged', { count: purged });
+  const work = separately();
+  await work.run('privacy export purge', async () => {
+    const purged = await purgeExpiredExports(env.DB, env.EXPORTS, now);
+    if (purged) log.info('privacy exports purged', { count: purged });
+  });
   const outcomes = await runDueExportDestinations(
     { db: env.DB, vault: exportVault(env), fetch },
     now,
@@ -86,7 +123,7 @@ export async function runExportDestinations(
       outcome.workspaceId,
     );
     for (const admin of admins) {
-      await mail.send({
+      const notice = {
         category: 'export_destination_failing',
         from: { name: 'Swarm', address: `notifications@${env.PLATFORM_MAIL_DOMAIN}` },
         to: admin.email,
@@ -94,9 +131,12 @@ export async function runExportDestinations(
         text: `Swarm could not write to one of your export destinations ${EXPORT_DESTINATION_NOTIFY_AFTER} times in a row. It keeps retrying on its schedule.\n\nLast error: ${outcome.error}\n\nCheck the bucket and keys in the publication's export destinations, and use "Test connection".\n`,
         html: `<p>Swarm could not write to one of your export destinations ${EXPORT_DESTINATION_NOTIFY_AFTER} times in a row. It keeps retrying on its schedule.</p><p>Last error: ${escape(outcome.error ?? '')}</p><p>Check the bucket and keys in the publication’s export destinations, and use “Test connection”.</p>`,
         tags: { workspace: outcome.workspaceId },
-      });
+      };
+      // The threshold is passed once, so an admin after a refused address has no other chance.
+      await work.run('export destination notice', () => mail.send(notice));
     }
   }
+  work.done();
 }
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);

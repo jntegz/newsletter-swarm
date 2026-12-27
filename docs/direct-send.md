@@ -40,7 +40,7 @@ The same rules as Broadcasts:
 ## Plans and the daily limit
 
 - Paid plans only: on `free` every request is `403 plan_required`.
-- `PLAN_LIMITS.directSendsPerDay` per workspace (Pro 10,000, Scale 100,000, Enterprise 1,000,000), counted from 00:00 UTC. Every recorded send counts, including `suppressed` ones. The row is inserted with a conditional `INSERT … SELECT … WHERE (count today) < limit`, so concurrent requests cannot overshoot. Over the limit: `429 rate_limited` with `Retry-After` until midnight UTC.
+- `PLAN_LIMITS.directSendsPerDay` per workspace (Pro 10,000, Scale 100,000, Enterprise 1,000,000), counted from 00:00 UTC. Every recorded send counts, including `suppressed` ones. A counter per workspace and day (`direct_send_days`) goes up in the same transaction that records the send, and stops that transaction once it reaches the limit, so concurrent requests cannot overshoot and a check costs one row however many sends came before. The counter is not lowered when a send's publication is deleted; the jobs worker drops finished days. Over the limit: `429 rate_limited` with `Retry-After` until midnight UTC.
 - The `/v2` per-minute rate limit applies on top.
 
 ## Sending limits

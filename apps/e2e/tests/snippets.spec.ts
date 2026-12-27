@@ -25,7 +25,7 @@ test('a writer links a snippet, edits it everywhere, and detaches a copy', async
   request,
 }) => {
   test.setTimeout(120_000);
-  // The flag goes on before any page reads it: the api keeps a Channel's flags for a minute.
+  // The flag goes on before any page reads it.
   const channel = await publication(page, request, 'snippets', ['snippets']);
   await api(page, 'POST', `/api/v1/channels/${channel.id}/snippets`, {
     name: 'Sign-off',

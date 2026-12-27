@@ -2,9 +2,16 @@
 // offline. Server-rendered, no script unless a page shows an embed's player. Anything that doesn't depend on the reader is cacheable at
 // the edge for every reader class; Dispatch pages say which class they were rendered for (see
 // render/html.ts cacheHeaders).
-import { renderWeb, collectMediaIds, RenderError, type WebRendered } from '@swarm/mail';
+import {
+  ASK_POLL_NODE,
+  renderWeb,
+  collectMediaIds,
+  RenderError,
+  type WebRendered,
+} from '@swarm/mail';
 import { Hono } from 'hono';
 import { askBlocksFor, recordMemberEvent } from '@swarm/engine';
+import { callerNetwork } from '@swarm/runtime';
 import { partnerPicksHtml } from './partners';
 import type { SiteBindings, SiteContext } from '../context';
 import {
@@ -24,7 +31,7 @@ import {
   mediaMap,
   neighbours,
   pinnedDispatches,
-  publishedPages,
+  publishedPage,
   search,
   sections,
   seriesPlace,
@@ -54,15 +61,15 @@ const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const HOME_COUNT = 13;
 
 /**
- * Searches per client IP: the READER_LIMITER binding (10 a minute), under its own key. Without the
+ * Searches per client IP (an IPv6 /64 is one client): the READER_LIMITER binding (10 a minute), under its own key. Without the
  * binding, refused outside development and tests, like reader sign-in.
  */
 async function underSearchLimit(c: SiteContext): Promise<boolean> {
   const limiter = c.get('env').READER_LIMITER;
   if (!limiter)
     return c.get('env').ENVIRONMENT === 'development' || c.get('env').ENVIRONMENT === 'test';
-  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
-  const { success } = await limiter.limit({ key: `search:${ip}` });
+  const caller = callerNetwork(c.req.header('cf-connecting-ip') ?? 'unknown');
+  const { success } = await limiter.limit({ key: `search:${caller}` });
   return success;
 }
 
@@ -343,7 +350,10 @@ pages.get('/p/:slug', async (c) => {
     // the owner's code and the tools it loads.
     ...(dispatch.visibility !== 'public' && access.entitled ? { noOwnerCode: true } : {}),
   });
-  return sendPage(c, html, { cache, tags: [dispatch.id] });
+  // A post changes only when someone changes something, except for a poll, which closes, and the
+  // Gate's coupon, which runs out.
+  const steady = !access.timed && !dispatch.contentJson.includes(`"${ASK_POLL_NODE}"`);
+  return sendPage(c, html, { cache, tags: [dispatch.id], steady });
 });
 
 pages.get('/about', async (c) => {
@@ -505,48 +515,67 @@ pages.get('/offline', (c) =>
 pages.get('/:slug', async (c) => {
   const slug = c.req.param('slug');
   if (!SLUG.test(slug) || slug.length > 60) return notFoundPage(c);
-  const [custom] = await publishedPages(c.get('env'), c.get('channel').id, slug);
+  const custom = await publishedPage(c.get('env'), c.get('channel').id, slug);
   if (!custom) return notFoundPage(c);
   const rendered = await renderDocument(c, custom.contentJson);
   const content = rendered ? `${rendered.freeHtml}${rendered.gatedHtml}` : '';
   // With the flag off, a landing page is shown as the ordinary page it also is.
   if (custom.landingFormId && (await siteFlags(c)).landing_pages) {
-    const form = await siteForm(c.get('env'), c.get('channel'), custom.landingFormId);
-    return page(c, {
+    const form = await siteForm(c, custom.landingFormId);
+    return page(
+      c,
+      {
+        narrow: true,
+        meta: {
+          title: custom.title,
+          description: rendered?.excerpt || custom.title,
+          path: `/${custom.slug}`,
+        },
+        bare: true,
+        subscribe: false,
+        bodyClass: 'sw-landing',
+        body: `<div class="sw-article">${pagehead(custom.title)}<div class="sw-prose">${content}</div>
+<section class="sw-subscribe" aria-label="Sign up">${subscribeForm(c.get('env'), form)}</section></div>`,
+        css: rendered?.css ?? '',
+        players: playersOf(rendered),
+      },
+      { steady: true },
+    );
+  }
+  return page(
+    c,
+    {
       narrow: true,
       meta: {
         title: custom.title,
         description: rendered?.excerpt || custom.title,
         path: `/${custom.slug}`,
       },
-      bare: true,
-      subscribe: false,
-      bodyClass: 'sw-landing',
-      body: `<div class="sw-article">${pagehead(custom.title)}<div class="sw-prose">${content}</div>
-<section class="sw-subscribe" aria-label="Sign up">${subscribeForm(c.get('env'), form)}</section></div>`,
+      body: `<div class="sw-article">${pagehead(custom.title)}<div class="sw-prose">${content || empty('Nothing here yet.')}</div></div>`,
       css: rendered?.css ?? '',
       players: playersOf(rendered),
-    });
-  }
-  return page(c, {
-    narrow: true,
-    meta: {
-      title: custom.title,
-      description: rendered?.excerpt || custom.title,
-      path: `/${custom.slug}`,
     },
-    body: `<div class="sw-article">${pagehead(custom.title)}<div class="sw-prose">${content || empty('Nothing here yet.')}</div></div>`,
-    css: rendered?.css ?? '',
-    players: playersOf(rendered),
-  });
+    { steady: true },
+  );
 });
 
 /**
- * The 404 page: branded for the Channel. Also used by routes that run before tenant resolution
- * (public media on any host), where there is no Channel; those get a plain page.
+ * Addresses no page has and hardly any person opens: files, dot files and folders, and WordPress's
+ * own folders, which scanners ask for by the thousand. A slug never contains a dot. Old pages that
+ * ended in .html are left out: people still follow links to those.
+ */
+const SCANNED_PATH =
+  /\/\.|\/wp-(?:admin|content|includes|json)(?:\/|$)|\.(?:php\d?|phtml|phar|aspx?|ashx|jspx?|cgi|env|git|sql|sqlite|db|bak|old|orig|save|swp|ini|conf|cfg|log|ya?ml|toml|pem|key|zip|tar|t?gz|rar|7z|json|xml|txt|m?js|map|css|ico|png|jpe?g|gif|webp|svg|woff2?|ttf)$/i;
+
+/**
+ * The 404 page: branded for the Channel, or a few plain lines for a scanner, which cost no query
+ * beyond the one that found the Channel. This runs once nothing else answered, so a redirect the
+ * publisher set for an old .php address has already been followed. Also used by routes that run
+ * before tenant resolution (public media on any host), where there is no Channel; those get the
+ * plain page too.
  */
 export async function notFoundPage(c: SiteContext): Promise<Response> {
-  if (!c.get('channel') || !c.get('env')) {
+  if (!c.get('channel') || !c.get('env') || SCANNED_PATH.test(new URL(c.req.url).pathname)) {
     return c.html(
       '<!doctype html><html lang="en"><meta charset="utf-8"><title>Not found</title><p>Page not found.</p></html>',
       404,

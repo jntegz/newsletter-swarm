@@ -28,7 +28,6 @@ export async function enableFlag(key: FlagKey, workspaceId: string, channelId: s
   )
     .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, key, channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
 }
 
 /** A connected Stripe account for the Channel, as the Connect flow would leave it. */

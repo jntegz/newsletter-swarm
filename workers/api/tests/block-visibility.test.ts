@@ -82,7 +82,6 @@ describe('email or website blocks', () => {
     )
       .bind(id)
       .run();
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${id}`);
 
     // Renaming the post renders it again: the stored setting still keeps the block out.
     const renamed = await data<Dispatch>(

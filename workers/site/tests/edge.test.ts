@@ -1,5 +1,6 @@
-import { env } from 'cloudflare:test';
+import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { cacheQuery, edgeCacheKey, edgeTtl, isCacheLookupPath } from '../src/edge/cache';
 import { isVerifiedSearchCrawler } from '../src/edge/crawler';
 import { parseSiteEnv } from '../src/env';
@@ -16,6 +17,7 @@ import {
   sessionCookie,
   setSettings,
   testSite,
+  type SeededChannel,
 } from './helpers';
 
 const site = testSite();
@@ -159,6 +161,139 @@ describe('Bot Rules', () => {
   });
 });
 
+describe('what a request asks the database before anything is shown', () => {
+  /** One request to the real site, and what it cost until the answer. */
+  async function ask(url: string, init: RequestInit = {}) {
+    let res: Response | undefined;
+    const ctx = createExecutionContext();
+    const cost = await costOf(env.DB, async (DB) => {
+      res = await app.fetch(new Request(url, { redirect: 'manual', ...init }), { ...env, DB }, ctx);
+    });
+    await waitOnExecutionContext(ctx);
+    return { res: res!, trips: cost.trips };
+  }
+
+  async function addHostname(ch: SeededChannel, hostname: string, role: 'web' | 'apex_redirect') {
+    await env.DB.prepare(
+      `INSERT INTO custom_hostnames (id, workspace_id, channel_id, hostname, role, status, is_primary, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, 0, 0)`,
+    )
+      .bind(
+        `hn_${crypto.randomUUID().replace(/-/g, '')}`,
+        ch.workspaceId,
+        ch.channelId,
+        hostname,
+        role,
+        role === 'web' ? 1 : 0,
+      )
+      .run();
+  }
+
+  it('finds the Channel, its redirect and its Bot Rules in one query, on both kinds of address', async () => {
+    const ch = await seedChannel({ aiBots: 'custom' });
+    const other = await seedChannel({ aiBots: 'custom' });
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO bot_rules (channel_id, agent, action, updated_at) VALUES (?1, 'gptbot', 'block', 0)",
+      ).bind(ch.channelId),
+      env.DB.prepare(
+        "INSERT INTO bot_rules (channel_id, agent, action, updated_at) VALUES (?1, 'claudebot', 'block', 0)",
+      ).bind(other.channelId),
+    ]);
+    await addRedirect(ch.channelId, '/old', '/new');
+    await addRedirect(other.channelId, '/theirs', '/new');
+    const domain = `www.${ch.slug}.example`;
+    await addHostname(ch, domain, 'web');
+    await addHostname(ch, `${ch.slug}.example`, 'apex_redirect');
+
+    for (const origin of [ch.origin, `http://${domain}`]) {
+      const moved = await ask(`${origin}/old/?a=1`);
+      expect(moved.res.status, origin).toBe(301);
+      expect(moved.res.headers.get('location'), origin).toBe('/new?a=1');
+      expect(moved.trips, origin).toBe(1);
+
+      const blocked = await ask(`${origin}/`, { headers: { 'user-agent': GPTBOT_UA } });
+      expect(blocked.res.status, origin).toBe(403);
+      expect(blocked.trips, origin).toBe(1);
+
+      // Another publication's redirects and rules are never used.
+      expect((await ask(`${origin}/theirs`)).res.status, origin).toBe(404);
+      const claude = await ask(`${origin}/`, { headers: { 'user-agent': CLAUDEBOT_UA } });
+      expect(claude.res.status, origin).toBe(200);
+    }
+    const apex = await ask(`http://${ch.slug}.example/old`);
+    expect(apex.res.status).toBe(301);
+    expect(apex.res.headers.get('location')).toBe(`http://${domain}/old`);
+    expect(apex.trips).toBe(1);
+  });
+
+  it('takes a new redirect, a new rule and a paused Channel from the next request on', async () => {
+    const ch = await seedChannel({ aiBots: 'custom' });
+    const page = () => ask(`${ch.origin}/about`, { headers: { 'user-agent': GPTBOT_UA } });
+    expect((await page()).res.status).toBe(200);
+    await env.DB.prepare(
+      "INSERT INTO bot_rules (channel_id, agent, action, updated_at) VALUES (?1, 'gptbot', 'block', 0)",
+    )
+      .bind(ch.channelId)
+      .run();
+    expect((await page()).res.status).toBe(403);
+    await addRedirect(ch.channelId, '/about', '/elsewhere', 302);
+    expect((await page()).res.headers.get('location')).toBe('/elsewhere');
+    await env.DB.prepare("UPDATE channels SET status = 'paused' WHERE id = ?1")
+      .bind(ch.channelId)
+      .run();
+    expect((await page()).res.status).toBe(404);
+  });
+
+  it('answers paths only scanners ask for without drawing a page', async () => {
+    const ch = await seedChannel({});
+    for (const path of [
+      '/wp-login.php',
+      '/blog/wp-includes/js/x',
+      '/wp-json/wp/v2/users',
+      '/wp-content/plugins/akismet/readme.txt',
+      '/.env',
+      '/.env.production',
+      '/.git/config',
+      '/backup.sql',
+      '/favicon.ico',
+      '/p/shell.php',
+    ]) {
+      const { res, trips } = await ask(`${ch.origin}${path}`);
+      expect(res.status, path).toBe(404);
+      expect((await res.text()).length, path).toBeLessThan(200);
+      expect(trips, path).toBe(1);
+    }
+    const posted = await ask(`${ch.origin}/xmlrpc.php`, { method: 'POST', body: '<x/>' });
+    expect(posted.res.status).toBe(404);
+    expect(posted.trips).toBe(1);
+  });
+
+  it('still follows a redirect from such a path, and shows people the full 404 page', async () => {
+    const ch = await seedChannel({});
+    await addRedirect(ch.channelId, '/index.php', '/archive');
+    await addRedirect(ch.channelId, '/wp-content/uploads/guide.pdf', '/p/guide');
+    expect((await ask(`${ch.origin}/index.php?p=12`)).res.headers.get('location')).toBe(
+      '/archive?p=12',
+    );
+    expect(
+      (await ask(`${ch.origin}/wp-content/uploads/guide.pdf`)).res.headers.get('location'),
+    ).toBe('/p/guide');
+    await env.DB.prepare(
+      `INSERT INTO site_pages (id, channel_id, slug, title, content_json, status, created_at, updated_at)
+       VALUES (?1, ?2, 'wp-content-tips', 'Tips', '{"type":"doc","content":[]}', 'published', 0, 0)`,
+    )
+      .bind(`pg_${crypto.randomUUID().replace(/-/g, '')}`, ch.channelId)
+      .run();
+    expect((await ask(`${ch.origin}/wp-content-tips`)).res.status).toBe(200);
+    for (const path of ['/no-such-page', '/2019/05/an-old-post.html', '/p/gone']) {
+      const { res } = await ask(`${ch.origin}${path}`);
+      expect(res.status, path).toBe(404);
+      expect(await res.text(), path).toContain('Browse the archive');
+    }
+  });
+});
+
 describe('verified search crawlers', () => {
   const IP = '66.249.66.1';
   const REVERSE = '1.66.249.66.in-addr.arpa';
@@ -253,7 +388,6 @@ describe('verified search crawlers', () => {
     )
       .bind(`ff_${crypto.randomUUID()}`, ch.channelId)
       .run();
-    await env.CACHE.delete(`flags:v1:${ch.workspaceId}:${ch.channelId}`);
     expect((await whoami(ch.origin)).crawler).toBe(true);
 
     // Same request without Cloudflare's verification: a forged User-Agent.

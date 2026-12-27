@@ -75,7 +75,6 @@ describe('GET /api/v1/channels/{channelId}/flags', () => {
          VALUES (?1, 'split_tests', 'channel', ?2, 0, ?3)`,
       ).bind(newId('featureFlag'), channelId, now),
     ]);
-    await env.CACHE.delete(`flags:v1:${owner.workspaceId}:${channelId}`);
     const { flags } = await data<Flags>(
       await call('GET', `/api/v1/channels/${channelId}/flags`, { cookie: viewer.cookie }),
     );

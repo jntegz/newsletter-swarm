@@ -53,7 +53,6 @@ async function enableFlag(key: FlagKey, workspaceId: string, channelId: string) 
   )
     .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, key, channelId)
     .run();
-  await env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`);
 }
 
 async function cacheVersion(channelId: string): Promise<number> {

@@ -500,15 +500,12 @@ describe('scheduling', () => {
       LINK_HOSTNAMES: 'dev',
     });
 
-  const enable = (channelId: string, workspaceId: string) =>
-    Promise.all([
-      env.DB.prepare(
-        `INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at) VALUES (?1, 'best_time_send', 'channel', ?2, 1, 0)`,
-      )
-        .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channelId)
-        .run(),
-      env.CACHE.delete(`flags:v1:${workspaceId}:${channelId}`),
-    ]);
+  const enable = (channelId: string) =>
+    env.DB.prepare(
+      `INSERT INTO feature_flags (id, key, scope, scope_id, enabled, updated_at) VALUES (?1, 'best_time_send', 'channel', ?2, 1, 0)`,
+    )
+      .bind(`ff_${crypto.randomUUID().replace(/-/g, '')}`, channelId)
+      .run();
 
   async function due(channelId: string, bestTime: number) {
     const dispatch = await seedDispatch(channelId, { status: 'scheduled', publish_at: START - 1 });
@@ -520,7 +517,7 @@ describe('scheduling', () => {
 
   it('carries the choice from a scheduled post to its send, and clears it', async () => {
     const { channel } = await world();
-    await enable(channel.channelId, channel.workspaceId);
+    await enable(channel.channelId);
     const id = await due(channel.channelId, 1);
     const [broadcastId] = await startDue(sendEnv(), START);
     expect(

@@ -33,11 +33,6 @@ async function quickPass(email: string, headers: Record<string, string> = {}) {
 
 const code = (secret: string, step = totpStep()) => hotp(base32Decode(secret), step);
 
-/** Drops the KV copy of a session, as if its 5-minute cache entry had expired. */
-async function forgetCache(cookie: string) {
-  await env.CACHE.delete(`sess:v2:${await sha256Hex(cookie.split('=')[1] as string)}`);
-}
-
 async function sessionState(cookie: string) {
   const res = await call('GET', '/api/v1/auth/session', { cookie });
   expect(res.status).toBe(200);
@@ -192,7 +187,6 @@ describe('second-factor sessions', () => {
     )
       .bind(owner.me.operator.id)
       .run();
-    await forgetCache(laptop.cookie);
     expect((await sessionState(laptop.cookie)).secondFactor.state).toBe('verify');
     const res = await call('GET', '/api/v1/workspaces', { cookie: laptop.cookie });
     expect(res.status).toBe(401);
@@ -381,7 +375,6 @@ describe('recovery codes', () => {
     await env.DB.prepare('UPDATE sessions SET mfa_verified_at = ?1 WHERE operator_id = ?2')
       .bind(Date.now() - 11 * 60_000, owner.me.operator.id)
       .run();
-    await forgetCache(cookie);
     const stale = await call('POST', '/api/v1/security/recovery-codes', { cookie });
     expect(stale.status).toBe(403);
     expect(await stale.json()).toMatchObject({
@@ -556,7 +549,6 @@ describe('passkeys', () => {
     await env.DB.prepare('UPDATE sessions SET mfa_verified_at = ?1 WHERE operator_id = ?2')
       .bind(Date.now() - 60 * 60_000, owner.me.operator.id)
       .run();
-    await forgetCache(enrolled.cookie);
     const res = await call('POST', '/api/v1/security/passkeys/options', {
       cookie: enrolled.cookie,
     });
@@ -575,7 +567,6 @@ describe('passkeys', () => {
       await env.DB.prepare('UPDATE sessions SET mfa_verified_at = ?1 WHERE token_hash = ?2')
         .bind(at, await sha256Hex(cookie.split('=')[1] as string))
         .run();
-      await forgetCache(cookie);
     };
     await setVerifiedAt(fresh, Date.now());
     await setVerifiedAt(stale, Date.now() - 60 * 60_000);
@@ -601,7 +592,6 @@ describe('policy and grace', () => {
     await env.DB.prepare('UPDATE operators SET mfa_required_since = ?1 WHERE id = ?2')
       .bind(Date.now() - 15 * 24 * 3600_000, session.me.operator.id)
       .run();
-    await forgetCache(session.cookie);
   }
 
   it('after the grace period an owner without a factor must enrol first', async () => {
@@ -640,7 +630,6 @@ describe('policy and grace', () => {
     await env.DB.prepare("DELETE FROM seats WHERE operator_id = ?1 AND role = 'owner'")
       .bind(viewer.me.operator.id)
       .run();
-    await forgetCache(viewer.cookie);
     expect((await sessionState(viewer.cookie)).secondFactor.required).toBe(false);
 
     for (const session of [viewer, admin]) {
@@ -669,7 +658,6 @@ describe('policy and grace', () => {
       require2fa: 'all',
       seatsWithoutSecondFactor: 3,
     });
-    await forgetCache(viewer.cookie);
     const status = (await sessionState(viewer.cookie)).secondFactor;
     expect(status).toMatchObject({ state: 'ok', required: true });
     expect(status.enrollBy).not.toBeNull();
@@ -703,7 +691,6 @@ describe('policy and grace', () => {
     await env.DB.prepare("DELETE FROM seats WHERE operator_id = ?1 AND role = 'owner'")
       .bind(op.me.operator.id)
       .run();
-    await forgetCache(op.cookie);
     expect((await sessionState(op.cookie)).secondFactor.required).toBe(false);
 
     // Removing the only factor is fine while nothing requires one; recovery codes go with it.
@@ -728,7 +715,6 @@ describe('policy and grace', () => {
         Date.now(),
       )
       .run();
-    await forgetCache(enrolled.cookie);
     expect((await sessionState(enrolled.cookie)).secondFactor.required).toBe(true);
   });
 

@@ -28,7 +28,7 @@ import { channelsQuery } from '../api/queries';
 import { useWorkspaceFlag } from '../channel';
 import { useSession } from '../session';
 import { RESOURCE_LABEL, ScopePicker, scopesOf, type AccessMap } from './ScopePicker';
-import { formError, useStepUp } from './StepUp';
+import { ActionError, formError, useStepUp } from './StepUp';
 
 /** Developer sub-sections. Add a tab here and a child route of /settings/developers. */
 const DEVELOPER_TABS = [
@@ -237,11 +237,9 @@ export function ApiKeysSettings() {
         </ul>
       )}
       <div className="p-2" />
-      {formError(keep.error) && (
-        <div className="px-5 pb-4">
-          <ErrorNotice message={keep.error!.message} />
-        </div>
-      )}
+      <div className="px-5 pb-4 empty:hidden">
+        <ActionError error={keep.error} />
+      </div>
       {stepUp}
 
       {creating && (
@@ -478,7 +476,7 @@ function CreateKeyDialog({
               />
             </div>
           </details>
-          {error && !error.details.length && <ErrorNotice message={error.message} />}
+          <ActionError form error={error} />
         </form>
       </Dialog>
       {stepUp}

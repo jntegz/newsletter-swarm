@@ -140,7 +140,6 @@ describe('the /links page', () => {
     expect((await get(ch, `/_swarm/hub/${id}`)).status).toBe(404);
 
     await flag(ch.channelId);
-    await env.CACHE.delete(`flags:v1:${ch.workspaceId}:${ch.channelId}`);
     await hubSettings(ch.channelId, { enabled: 0 });
     expect((await view(ch, '/links')).status).toBe(404);
     expect((await get(ch, `/_swarm/hub/${id}`)).status).toBe(404);

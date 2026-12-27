@@ -4,15 +4,20 @@ import { env } from 'cloudflare:test';
 import { EXPORT_DESTINATION_NOTIFY_AFTER, EXPORT_SETTLE_MS, newId } from '@swarm/domain';
 import {
   createDsrRequest,
+  DESTINATION_COLUMNS,
   eraseAddress,
   openCredentials,
   recordMemberEvent,
+  recordMemberEvents,
+  runExportDestination,
   sealCredentials,
   setMemberTracking,
+  type DestinationRow,
 } from '@swarm/engine';
 import { parseKeyring } from '@swarm/tokens';
 import { describe, expect, it } from 'vitest';
 import { encrypt } from '@swarm/vault/testing';
+import { costOf } from '../../../scripts/lib/d1-meter';
 import { runExportDestinations, runPrivacy } from '../src/handlers/privacy';
 import { addField, addMember, jobsEnv, one, seedChannel, seedFeedAdmin } from './helpers';
 
@@ -268,6 +273,79 @@ describe('export destinations', () => {
     expect(objects(picked.path, 'members').find((l) => l.id === active)?.fields).toEqual({
       plan: 'gold',
     });
+  });
+
+  it('sends an event stamped earlier than its neighbours, and every event exactly once', async () => {
+    const channel = await seedChannel();
+    const ada = await addMember(channel.channelId, `ada-${crypto.randomUUID()}@example.org`);
+    const { path } = await seedDestination(channel);
+    const now = Date.now();
+    const event = (days: number, at: number) =>
+      recordMemberEvent(env.DB, { type: 'unengaged', memberId: ada, payload: { days } }, at);
+    const run = async (at: number) => {
+      const s3 = fakeS3();
+      await runExportDestinations(jobsEnv().env, at, s3.fetch);
+      return s3.calls
+        .filter((c) => new URL(c.url).pathname.startsWith(`${path}events/`))
+        .flatMap((c) => c.body.trim().split('\n'))
+        .map((line) => (JSON.parse(line) as { payload: { days: number } }).payload.days);
+    };
+    await event(1, now - HOUR);
+    // Too new for the first run, and followed by one a slower writer stamped before it.
+    await event(2, now);
+    await event(3, now - HOUR);
+    expect(await run(now + 1000)).toEqual([1]);
+    expect(await run(now + HOUR)).toEqual([2, 3]);
+    expect(await run(now + 2 * HOUR)).toEqual([]);
+  });
+
+  it("doesn't read other publications' events again on every run of a quiet one", async () => {
+    const quiet = await seedChannel();
+    const pending = await addMember(quiet.channelId, `p-${crypto.randomUUID()}@example.org`, {
+      status: 'pending',
+    });
+    const busy = await seedChannel();
+    const reader = await addMember(busy.channelId, `r-${crypto.randomUUID()}@example.org`);
+    const now = Date.now();
+    await recordMemberEvent(
+      env.DB,
+      { type: 'member_joined', memberId: pending, payload: { source: 'form', status: 'pending' } },
+      now,
+    );
+    await recordMemberEvents(
+      env.DB,
+      Array.from({ length: 300 }, (_, i) => ({
+        type: 'unengaged' as const,
+        memberId: reader,
+        payload: { days: i + 1 },
+      })),
+      now,
+    );
+    const { id } = await seedDestination(quiet);
+    const run = async (at: number) => {
+      const row = await env.DB.prepare(
+        `SELECT ${DESTINATION_COLUMNS} FROM export_destinations WHERE id = ?1`,
+      )
+        .bind(id)
+        .first<DestinationRow>();
+      return costOf(env.DB, (db) =>
+        runExportDestination(
+          {
+            db,
+            vault: {
+              fields: () => Promise.reject(new Error('no fields in this scope')),
+              sign: (_, { key }) =>
+                Promise.resolve({ url: `https://s3.example/${key}`, headers: [] }),
+            },
+            fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+          },
+          row!,
+          at,
+        ),
+      );
+    };
+    expect((await run(now + 2 * EXPORT_SETTLE_MS)).rowsRead).toBeGreaterThan(300);
+    expect((await run(now + HOUR)).rowsRead).toBeLessThan(20);
   });
 
   it('marks a failing destination, retries it on the next run and emails admins once', async () => {
