@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import {
   LOCK_FILE,
   checksum,
+  formatLock,
   parseLock,
   readMigrations,
   verifyMigrations,
@@ -273,6 +276,23 @@ describe('verifyMigrations', () => {
       verifyMigrations({ files: ['0001_a.sql', '0002_b.sql'], read, lock: late }).problems,
       ['0001_a.sql: new migration sorts before 0002_b.sql'],
     );
+  });
+
+  it('reads a checkout with Windows line endings as what was committed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'swarm-migrations-'));
+    try {
+      const sql = 'CREATE TABLE a (id TEXT);\n-- and a comment\n';
+      const locked = formatLock([{ name: '0001_a.sql', sha256: checksum(sql) }]);
+      writeFileSync(join(dir, '0001_a.sql'), sql.replaceAll('\n', '\r\n'));
+      const { files, read } = readMigrations(dir);
+      const lock = parseLock(locked.replaceAll('\n', '\r\n'));
+      assert.deepEqual(verifyMigrations({ files, read, lock }), { problems: [], unlocked: [] });
+      // An edit is still one.
+      writeFileSync(join(dir, '0001_a.sql'), 'CREATE TABLE b (id TEXT);\r\n');
+      assert.equal(verifyMigrations({ files, read, lock }).problems.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('allows gaps but rejects a shared number and bad names', () => {

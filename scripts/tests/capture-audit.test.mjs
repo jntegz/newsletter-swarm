@@ -24,7 +24,7 @@ test('the capture worker has no step engine of its own: it runs through @swarm/e
     }
   }
   const subscribe = readFileSync(join(ROOT, 'workers/capture/src/routes/subscribe.ts'), 'utf8');
-  assert.match(subscribe, /\bsubscribe,\n[\s\S]*from '@swarm\/engine'/);
+  assert.match(subscribe, /\bsubscribe,\r?\n[\s\S]*from '@swarm\/engine'/);
   assert.doesNotMatch(subscribe, /INSERT INTO members/);
 });
 

@@ -15,7 +15,9 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+/** A file of the repository, with LF: a Windows checkout can have CRLF. */
+const read = (path) =>
+  readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const WORKFLOWS = ['.github/workflows/ci.yml', '.github/workflows/release.yml'];
 
 /** The jobs of a workflow, by name, as their text (two-space job keys under `jobs:`). */

@@ -1,7 +1,8 @@
 // Migrations are forward-only: once a file in migrations/ is committed it may have been applied to
 // staging or production, so it never changes. migrations/SHA256SUMS records each file's checksum
 // (the `shasum -a 256` format); a new migration is appended with `pnpm migrations:lock`, and the
-// tests fail when a recorded file was edited, renamed or removed.
+// tests fail when a recorded file was edited, renamed or removed. The checksums are of the files as
+// committed, with LF: a Windows checkout can have CRLF (core.autocrlf), which is not an edit.
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,6 +12,8 @@ export const MIGRATIONS_DIR = new URL('../../migrations/', import.meta.url).path
   '$1',
 );
 export const LOCK_FILE = join(MIGRATIONS_DIR, 'SHA256SUMS');
+
+const withLf = (text) => text.replaceAll('\r\n', '\n');
 
 export function migrationFiles(dir = MIGRATIONS_DIR) {
   return readdirSync(dir)
@@ -24,7 +27,7 @@ export function checksum(text) {
 
 /** `[{ name, sha256 }]` in file order. */
 export function parseLock(text) {
-  return text
+  return withLf(text)
     .split('\n')
     .filter((line) => line.trim() !== '')
     .map((line) => {
@@ -75,6 +78,6 @@ export function verifyMigrations({ files, read, lock }) {
 
 export function readMigrations(dir = MIGRATIONS_DIR) {
   const files = migrationFiles(dir);
-  const read = (name) => readFileSync(join(dir, name), 'utf8');
+  const read = (name) => withLf(readFileSync(join(dir, name), 'utf8'));
   return { files, read };
 }
