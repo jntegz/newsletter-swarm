@@ -114,10 +114,18 @@ export async function openSection(page: Page, name: string) {
     .click();
 }
 
-/** Starts a blank post from the "New post" menu and waits for the editor. */
+/**
+ * Starts a blank post from the "New post" menu and waits for the editor. Home stays on screen while
+ * Posts loads, and its menu closes with it: then the menu is opened again, on Posts.
+ */
 export async function newPost(page: Page) {
-  await page.getByRole('button', { name: 'New post' }).first().click();
-  await page.getByRole('button', { name: /^Blank post/ }).click();
+  const blank = page.getByRole('button', { name: /^Blank post/ });
+  await expect(async () => {
+    if (!(await blank.isVisible())) {
+      await page.getByRole('button', { name: 'New post' }).first().click({ timeout: 5_000 });
+    }
+    await blank.click({ timeout: 5_000 });
+  }).toPass({ timeout: 60_000 });
   await expect(page.getByRole('textbox', { name: 'Post body' })).toBeVisible();
 }
 
