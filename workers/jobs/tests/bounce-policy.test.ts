@@ -376,6 +376,77 @@ describe('soft bounces', () => {
     });
   });
 
+  it('regression: a bounce after the email was accepted counts, however often it is reported', async () => {
+    const now = Date.now() - 10 * DAY;
+    const week = policy({ softStreak: null, softWindow: { count: 3, days: 7 } });
+    const readerAtHold = async (
+      emailOf: (r: Awaited<ReturnType<typeof reader>>, at: number) => Promise<SesEvent[]>,
+    ) => {
+      const r = await reader();
+      await givePaidPlan(r.memberId, r.channelId);
+      await saveBouncePolicy(env.DB, r.workspaceId, week, null, now);
+      let last: SesEvent[] = [];
+      for (let i = 0; i < 3; i++) {
+        const at = now + i * DAY;
+        last = await emailOf(r, at);
+        for (const [n, event] of last.entries()) await applySesEvent(env.DB, event, at + n + 1);
+        // The last report counts: this one bounced in the end.
+        expect((await counters(r, now)).streak).toBe(1);
+      }
+      expect(await counters(r, now)).toEqual({ streak: 1, held: ['soft_window'] });
+      // Reported once more, a day later.
+      const report = last.find((event) => event.eventType === 'Delivery')!;
+      await applySesEvent(env.DB, report, now + 3 * DAY);
+      return counters(r, now);
+    };
+
+    // The server takes each email and returns it later.
+    const returned = await readerAtHold(async (r, at) => {
+      const id = await r.send(at);
+      return [delivered(id), bounce(id, 'Transient', FULL)];
+    });
+
+    // The same, after it turned the sender away at first.
+    const refused = await readerAtHold(async (r, at) => {
+      const id = await r.send(at);
+      return [bounce(id, 'Transient', BLOCK), delivered(id), bounce(id, 'Transient', FULL)];
+    });
+
+    // And for Direct Sends.
+    const direct = await readerAtHold(async (r, at) => {
+      const id = newId('directSend');
+      await env.DB.prepare(
+        `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, kind, status, created_at, sent_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'transactional', 'sent', ?5, ?5, ?5)`,
+      )
+        .bind(id, r.workspaceId, r.channelId, r.memberId, at)
+        .run();
+      const mail = { tags: { direct_send: [id] } };
+      return [
+        { eventType: 'Delivery', mail },
+        { ...bounce(id, 'Transient', FULL), mail },
+      ];
+    });
+    const kept = { streak: 1, held: ['soft_window'] };
+    expect({ returned, refused, direct }).toEqual({ returned: kept, refused: kept, direct: kept });
+  });
+
+  it('a soft bounce before the email got through doesn’t count, however often that is reported', async () => {
+    const r = await reader();
+    const now = Date.now() - 10 * DAY;
+    const id = await r.send(now);
+    await applySesEvent(env.DB, bounce(id, 'Transient', FULL), now + 1);
+    expect(await counters(r, now)).toEqual({ streak: 1, held: [] });
+    for (const at of [now + 2, now + DAY]) {
+      await applySesEvent(env.DB, delivered(id), at);
+      expect(await counters(r, now)).toEqual({ streak: 0, held: [] });
+    }
+    expect(await one('SELECT status, delivered_at FROM deliveries WHERE id = ?1', id)).toEqual({
+      status: 'delivered',
+      delivered_at: now + 2,
+    });
+  });
+
   it('"N within D days" stops even with deliveries in between, and "never" never stops', async () => {
     const windowed = await reader();
     await saveBouncePolicy(

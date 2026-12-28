@@ -510,8 +510,9 @@ const isPaid = async (db: D1Database, workspaceId: string, email: string, now: n
 
 /**
  * A delivered email ends the soft streak before it: only soft bounces of emails sent after it still
- * count. That is 0 for the latest email, and changes nothing when the report is a repeat or about
- * an older email, so it holds in whatever order reports arrive and whatever the email's status is.
+ * count, and its own from after its first report (accepted, then returned). That is 0 for the
+ * latest email, and changes nothing when the report is a repeat or about an older email. Run it
+ * before the statement that records this report.
  * A hold only soft bounces made goes with a streak of 0, and one of the "in a row" rule also when
  * the streak no longer reaches the workspace's number.
  */
@@ -535,8 +536,11 @@ export function deliveredStatement(
                  LEFT JOIN deliveries d ON d.id = e.send_id
                  LEFT JOIN direct_sends s ON s.id = e.send_id
                 WHERE e.workspace_id = ?1 AND e.email = ?2 AND e.kind = 'soft'
-                  AND e.created_at > ?5 AND e.send_id IS NOT ?4
-                  AND coalesce(d.sent_at, s.sent_at, s.created_at, e.created_at) > ?5) n
+                  AND e.created_at > ?5
+                  AND CASE WHEN e.send_id = ?4
+                      THEN e.created_at > coalesce(d.delivered_at,
+                                            CASE WHEN s.status = 'delivered' THEN s.updated_at END)
+                      ELSE coalesce(d.sent_at, s.sent_at, s.created_at, e.created_at) > ?5 END) n
         WHERE workspace_id = ?1 AND email = ?2 AND (soft_streak > n.later OR ${released})`,
     )
     .bind(

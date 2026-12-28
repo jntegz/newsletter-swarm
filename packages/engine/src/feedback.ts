@@ -539,9 +539,13 @@ export async function applySesEvent(
         },
         now,
       ),
+      // The time of the first report is kept whatever the status: a server can block an email at
+      // first and take it later.
       db
         .prepare(
-          `UPDATE deliveries SET status = 'delivered', delivered_at = coalesce(delivered_at, ?1) WHERE id = ?2 AND status = 'sent'`,
+          `UPDATE deliveries SET status = CASE WHEN status = 'sent' THEN 'delivered' ELSE status END,
+                  delivered_at = coalesce(delivered_at, ?1)
+            WHERE id = ?2 AND (status = 'sent' OR delivered_at IS NULL)`,
         )
         .bind(now, delivery.id),
     ]);
