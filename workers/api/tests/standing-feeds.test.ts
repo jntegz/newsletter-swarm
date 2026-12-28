@@ -284,8 +284,11 @@ describe('what an export destination sends (S04-P5-V-destination-scope)', () => 
 describe('changing who a destination sends that ran before it kept track of that', () => {
   const HOUR = 60 * 60_000;
 
-  /** A destination that sent `members` so far, as the version before left it, and two people. */
-  async function before(members: ExportScope['members']) {
+  /**
+   * A destination that sent `members` so far, as the version before left it, and two people. With
+   * `widenedAfter` it sent subscribed people only until then.
+   */
+  async function before(members: ExportScope['members'], widenedAfter?: number) {
     const a = await freshFactor(await admin());
     const channel = (await createChannel(owner)).id;
     const added = await call('POST', `/api/v1/channels/${channel}/export-destinations`, {
@@ -325,6 +328,24 @@ describe('changing who a destination sends that ran before it kept track of that
     const waiting = await member('pending');
     await events(subscribed, start, 'member_joined', 'confirmed', 'first');
     await events(waiting, start, 'member_joined', 'first');
+    if (widenedAfter !== undefined) {
+      const widened = await call('PATCH', `/api/v1/export-destinations/${id}`, {
+        cookie: a.cookie,
+        body: { scope: { members: 'all', fields: [] } },
+      });
+      expect(widened.status).toBe(200);
+      await env.DB.batch([
+        env.DB.prepare('UPDATE export_destinations SET created_at = ?1 WHERE id = ?2').bind(
+          start - HOUR,
+          id,
+        ),
+        env.DB.prepare(
+          `UPDATE audit_events SET created_at = CASE action WHEN 'export_destination.created' THEN ?1
+                                                           ELSE ?2 END WHERE target_id = ?3`,
+        ).bind(start - HOUR, start + widenedAfter, id),
+      ]);
+      await events(waiting, start + widenedAfter + 1, 'wide');
+    }
     // What the version before kept: how far it got, not for whom.
     await env.DB.prepare(
       `UPDATE export_destinations SET scope_json = ?1, scope_legacy = 0,
@@ -409,6 +430,21 @@ describe('changing who a destination sends that ran before it kept track of that
       'member_joined waiting',
     ]);
     expect(await d.run(d.start + 5 * HOUR)).toEqual([]);
+  });
+
+  it('regression: nor when it was widened before the update', async () => {
+    for (const narrowed of [false, true]) {
+      const d = await before('all', HOUR);
+      // Also when it is narrowed again before its next run.
+      if (narrowed) await d.setScope('active');
+      await d.confirm(d.start + 3 * HOUR);
+      expect(await d.run(d.start + 4 * HOUR)).toEqual([
+        'confirmed waiting',
+        'first waiting',
+        'member_joined waiting',
+      ]);
+      expect(await d.run(d.start + 5 * HOUR)).toEqual([]);
+    }
   });
 
   it('there and back again before the next run changes nothing', async () => {

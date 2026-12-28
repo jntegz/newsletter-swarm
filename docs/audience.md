@@ -115,7 +115,7 @@ Your list is yours, and you can take it out at any time. You need the Admin role
 
 The file includes every profile field. Each download is recorded in the audit log, and the file is deleted after 72 hours.
 
-**Fields and tags** also links to **Export destinations**, which can copy your subscriber data to storage of your own on a schedule. A new destination sends subscribed readers only, without profile fields; under **What it sends** you can pick fields, or choose everyone for a full backup. Destinations added before you could choose say **Older scope: everything** and keep sending everyone with every field until you change them.
+**Fields and tags** also links to **Export destinations**, which can copy your subscriber data to storage of your own on a schedule. A new destination sends subscribed readers only, without profile fields; under **What it sends** you can pick fields, or choose everyone for a full backup. Destinations added before you could choose say **Older scope: everything** and keep sending everyone with every field until you change them. If you load the files into a database, use an event's `seq` as its key: a line with a `seq` you already have is the same event.
 
 ## Segments
 

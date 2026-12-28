@@ -452,9 +452,11 @@ async function confirmedSince(
 /**
  * For a destination that passed events before `confirmed` and `everyone` were kept: writes down who
  * they went out for, going by the scope it still has. Run it before changing that scope. With 'all'
- * they went out for everybody. With 'active' it passed whoever wasn't subscribed when it wrote its
- * last event, so `confirmed` starts at the time of that one, which a failed run or a pause doesn't
- * change; someone who confirmed moments before that run can get their events twice, once.
+ * they went out for everybody, or since the audit log says it was widened to that: people it passed
+ * over before then may have confirmed since. With 'active' it passed whoever wasn't subscribed when
+ * it wrote its last event, so `confirmed` starts at the time of that one, which a failed run or a
+ * pause doesn't change. When its runs were isn't known, so this leaves nothing out, but an event can
+ * go out twice, with the same `seq`.
  */
 export function keepScopeStatement(
   db: D1Database,
@@ -464,13 +466,31 @@ export function keepScopeStatement(
   return db
     .prepare(
       `UPDATE export_destinations SET cursor_json =
-              CASE json_extract(scope_json, '$.members') WHEN 'all'
-              THEN json_set(cursor_json, '$.everyone',
-                            json_array(json_array(0, json_extract(cursor_json, '$.events'))))
-              ELSE json_set(cursor_json, '$.confirmed',
+              CASE WHEN json_extract(scope_json, '$.members') <> 'all'
+              THEN json_set(cursor_json, '$.confirmed',
                             coalesce((SELECT e.created_at FROM member_events e
                                        WHERE e.seq <= json_extract(cursor_json, '$.events')
-                                       ORDER BY e.seq DESC LIMIT 1), ?2)) END
+                                       ORDER BY e.seq DESC LIMIT 1), ?2))
+              WHEN widened.at IS NULL
+              THEN json_set(cursor_json, '$.everyone',
+                            json_array(json_array(0, json_extract(cursor_json, '$.events'))))
+              ELSE json_set(cursor_json, '$.confirmed', widened.at, '$.everyone',
+                            json_array(json_array(
+                              coalesce((SELECT e.seq FROM member_events e
+                                         WHERE e.seq <= json_extract(cursor_json, '$.events')
+                                           AND e.created_at <= widened.at
+                                         ORDER BY e.seq DESC LIMIT 1), 0),
+                              json_extract(cursor_json, '$.events')))) END
+         FROM (SELECT min(a.created_at) FILTER (WHERE a.members = 'all' AND a.created_at > a.narrow) AS at
+                 FROM (SELECT l.created_at, json_extract(l.metadata_json, '$.scope.members') AS members,
+                              max(l.created_at) FILTER (
+                                WHERE json_extract(l.metadata_json, '$.scope.members') = 'active') OVER () AS narrow
+                         FROM export_destinations d
+                         JOIN audit_events l ON l.workspace_id = d.workspace_id
+                              AND l.created_at >= d.created_at AND l.target_id = d.id
+                        WHERE d.id = ?1
+                          AND l.action IN ('export_destination.created', 'export_destination.updated')) a
+              ) widened
         WHERE id = ?1 AND json_extract(cursor_json, '$.events') > 0
           AND json_extract(cursor_json, '$.confirmed') IS NULL
           AND json_extract(cursor_json, '$.everyone') IS NULL`,
