@@ -101,6 +101,42 @@ describe('QuickPass', () => {
     expect(res.status).toBe(200);
   });
 
+  it('signs a new operator in when the database was busy as it wrote the audit log', async () => {
+    const email = uniqueEmail();
+    const token = await requestToken(email);
+    let writes = 0;
+    const db = new Proxy(env.DB, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => {
+          if (!sql.includes('INSERT INTO audit_events') || ++writes > 1) return target.prepare(sql);
+          const fail = () => Promise.reject(new Error('D1_ERROR: database is locked: SQLITE_BUSY'));
+          return { bind: () => ({ run: fail }) };
+        };
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await app.fetch(
+      new Request('http://localhost/api/v1/auth/quickpass/consume', {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ token, confirmEmail: email }),
+      }),
+      { ...env, DB: db },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    const { data } = await json<{ data: Me }>(res);
+    const { results } = await env.DB.prepare(
+      'SELECT action FROM audit_events WHERE workspace_id = ?1 ORDER BY seq',
+    )
+      .bind(data.workspaces[0]!.id)
+      .all<{ action: string }>();
+    expect(results.filter((r) => r.action === 'workspace.created')).toHaveLength(1);
+  });
+
   it('lets exactly one of two concurrent consumes win', async () => {
     const email = uniqueEmail();
     const token = await requestToken(email);

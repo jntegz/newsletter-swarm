@@ -5,6 +5,23 @@ import { sha256Hex } from '../src/lib/crypto';
 
 export const ORIGIN = 'http://localhost:5273';
 
+/** The test database, too busy for the first try of every batch. */
+export function busyBatches(): D1Database {
+  let tries = 0;
+  return new Proxy(env.DB, {
+    get(target, key) {
+      if (key === 'batch') {
+        return (statements: D1PreparedStatement[]) =>
+          ++tries % 2
+            ? Promise.reject(new Error('D1_ERROR: database is locked: SQLITE_BUSY'))
+            : target.batch(statements);
+      }
+      const value = Reflect.get(target, key) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 let ipCounter = 0;
 /** A fresh client IP per sign-in, so the per-IP QuickPass limit does not leak between tests. */
 export const nextIp = () => `198.51.${Math.floor(++ipCounter / 250)}.${ipCounter % 250}`;

@@ -1395,6 +1395,44 @@ describe('Gift subscriptions', () => {
     expect(await again.text()).toContain('already claimed');
   });
 
+  it('gives the months when the database is busy, as the gift is claimed by then', async () => {
+    const ch = await seedMoney();
+    const email = uniqueEmail('claimant');
+    const { token } = await paidGift(ch, { recipient: email });
+    // Too busy for the first try of every batch.
+    const batch = env.DB.batch.bind(env.DB);
+    let tries = 0;
+    const busy = vi
+      .spyOn(env.DB, 'batch')
+      .mockImplementation(((statements) =>
+        ++tries % 2
+          ? Promise.reject(new Error('D1_ERROR: database is locked: SQLITE_BUSY'))
+          : batch(statements)) as D1Database['batch']);
+    try {
+      expect((await post(ch, `/_swarm/gift/${token}`, { email })).status).toBe(200);
+    } finally {
+      busy.mockRestore();
+    }
+    const { results } = await env.DB.prepare(
+      `SELECT s.source, s.level_id FROM member_subscriptions s JOIN members m ON m.id = s.member_id
+        WHERE m.channel_id = ?1 AND m.email = ?2`,
+    )
+      .bind(ch.channelId, email)
+      .all();
+    expect(results).toEqual([{ source: 'gift', level_id: ch.levels.basic }]);
+    const events = await env.DB.prepare(
+      `SELECT e.type FROM member_events e JOIN members m ON m.id = e.member_id
+        WHERE m.channel_id = ?1 AND m.email = ?2 ORDER BY e.seq`,
+    )
+      .bind(ch.channelId, email)
+      .all<{ type: string }>();
+    expect(events.results.map((e) => e.type)).toEqual([
+      'member_joined',
+      'confirmed',
+      'level_purchased',
+    ]);
+  });
+
   it('refuses expired and unknown passes, and never signs in as an existing subscriber', async () => {
     const ch = await seedMoney();
     const expired = await paidGift(ch, { claimBy: Date.now() - 1000 });

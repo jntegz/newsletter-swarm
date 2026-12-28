@@ -25,7 +25,7 @@
  *   Still to come: unengaged (daily check in flows.ts), api_event (Phase 7).
  */
 import { MEMBER_EVENT_TYPES, type MemberEventPayloads, type MemberEventType } from '@swarm/domain';
-import { all, run } from './db';
+import { all, batch, run } from './db';
 import type { StoredValue } from './fields';
 
 export { MEMBER_EVENT_TYPES };
@@ -75,7 +75,7 @@ export async function recordMemberEvent(
   event: MemberEventInput,
   now: number = Date.now(),
 ): Promise<void> {
-  await memberEventStatement(db, event, now).run();
+  await recordMemberEvents(db, [event], now);
 }
 
 /** Appends several events in one batch. */
@@ -84,7 +84,10 @@ export async function recordMemberEvents(
   events: readonly MemberEventInput[],
   now: number = Date.now(),
 ): Promise<void> {
-  if (events.length) await db.batch(events.map((event) => memberEventStatement(db, event, now)));
+  await batch(
+    db,
+    events.map((event) => memberEventStatement(db, event, now)),
+  );
 }
 
 // ---- Conditional statements (placed before the write they describe) --------------------------

@@ -1,6 +1,6 @@
 // Second factors: TOTP (RFC 6238), recovery codes, attempt limits, step-up checks and the status
 // the dashboard reads. Sessions and the pending rule are in session.ts; routes in routes/security.ts.
-import { first, run, toIso } from '@swarm/db';
+import { batch, first, run, toIso } from '@swarm/db';
 import {
   MFA_ATTEMPTS_PER_OPERATOR,
   MFA_ATTEMPTS_PER_SESSION,
@@ -61,7 +61,7 @@ export async function issueRecoveryCodes(e: ApiEnv, operatorId: string): Promise
       ),
     );
   }
-  await e.DB.batch(statements);
+  await batch(e.DB, statements);
   return codes;
 }
 

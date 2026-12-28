@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   all,
+  appendAudit,
+  appendInstanceAudit,
   batch,
   first,
   ipPrefix,
@@ -71,6 +73,30 @@ describe('first and all', () => {
     const lostBatch = flakyDb(1);
     await expect(batch(lostBatch.db, [{} as D1PreparedStatement])).rejects.toThrow('internal');
     expect(lostBatch.calls()).toBe(1);
+  });
+
+  it('write both audit logs through a busy database', async () => {
+    const busy = 'D1_ERROR: database is locked: SQLITE_BUSY';
+    for (const append of [
+      (db: D1Database) => appendAudit(db, { workspaceId: 'ws_1', actorId: null, action: 'a.b' }),
+      (db: D1Database) => appendInstanceAudit(db, { actorId: null, action: 'a.b' }),
+    ]) {
+      // Two refused writes, then one that goes through.
+      let calls = 0;
+      const db = {
+        prepare: () => ({
+          bind: () => ({
+            first: async () => null,
+            run: async () => {
+              if (++calls < 3) throw new Error(busy);
+              return { success: true };
+            },
+          }),
+        }),
+      } as unknown as D1Database;
+      await append(db);
+      expect(calls).toBe(3);
+    }
   });
 
   it('do not retry an error that is not transient, and give up in the end', async () => {

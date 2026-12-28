@@ -23,7 +23,7 @@
 // meter (money/access.ts). POST /_swarm/gift-article/revoke stops the Member's own links to a
 // post; the publisher can stop every link to a post from the API.
 import { EmailSchema, newId } from '@swarm/domain';
-import { first, run } from '@swarm/db';
+import { batch, first, run } from '@swarm/db';
 import {
   GIFT_ARTICLE_MAX_PER_PERIOD,
   GIFT_ARTICLE_MAX_READS,
@@ -251,7 +251,7 @@ gifts.post('/_swarm/gift/:token', async (c) => {
 
   // A refund or dispute that lands after the claim above but before this batch ends the pass while
   // it has no member yet, so the grant is only written while the pass is still claimed.
-  await env.DB.batch([
+  await batch(env.DB, [
     env.DB.prepare(
       `INSERT INTO member_subscriptions (id, channel_id, member_id, level_id, source, status,
          current_period_end, created_at, updated_at)

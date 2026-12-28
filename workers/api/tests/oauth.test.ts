@@ -4,7 +4,18 @@ import { SELF, env } from 'cloudflare:test';
 import { SCOPE_LABELS, newId, type OAuthApp, type OAuthGrant, type SeatRole } from '@swarm/domain';
 import { DevMailbox } from '@swarm/mail';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { call, createChannel, freshFactor, json, seatAs, signIn, type Session } from './helpers';
+import { sha256Hex } from '../src/lib/crypto';
+import { issueTokens, revokeGrant } from '../src/v2/oauth';
+import {
+  busyBatches,
+  call,
+  createChannel,
+  freshFactor,
+  json,
+  seatAs,
+  signIn,
+  type Session,
+} from './helpers';
 import { data, errorCode } from './money-helpers';
 import {
   REDIRECT,
@@ -545,6 +556,18 @@ describe('consent and tokens', () => {
       client_id: clientId,
     });
     expect(await oauthError(latest)).toBe('invalid_grant');
+  });
+
+  it('issues tokens and revokes a grant when the database is busy', async () => {
+    const first = await connect(owner, clientId, 'sends:write');
+    const grant = await env.DB.prepare('SELECT grant_id FROM oauth_tokens WHERE token_hash = ?1')
+      .bind(await sha256Hex(first.access_token))
+      .first<{ grant_id: string }>();
+    const id = grant!.grant_id;
+    const next = await issueTokens(busyBatches(), id, id, ['sends:write']);
+    expect((await v2('GET', sendsPath(), next.access_token)).status).toBe(200);
+    await revokeGrant(busyBatches(), id);
+    expect((await v2('GET', sendsPath(), next.access_token)).status).toBe(401);
   });
 
   it('a refresh with a narrower scope issues an access token for that subset only', async () => {

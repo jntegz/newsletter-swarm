@@ -1,7 +1,7 @@
 // OAuth access tokens (oat_…): resolving a presented token to a principal, plus the token
 // bookkeeping the /oauth endpoints share (issuing, family revocation). Only sha256 of a token is
 // stored. Contract: docs/oauth.md.
-import { oauthAccessRow, oauthAccessScopes, run, sha256Hex } from '@swarm/db';
+import { batch, oauthAccessRow, oauthAccessScopes, run, sha256Hex } from '@swarm/db';
 import {
   OAUTH_ACCESS_PREFIX,
   OAUTH_ACCESS_TTL_SECONDS,
@@ -90,7 +90,8 @@ export async function issueTokens(
   const insert = `INSERT INTO oauth_tokens (id, grant_id, family_id, kind, token_hash, expires_at, created_at,
        scopes_json)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`;
-  await db.batch([
+  // The code or refresh token is spent by now, so an app that tried again would lose its grant.
+  await batch(db, [
     db
       .prepare(insert)
       .bind(
@@ -141,5 +142,5 @@ export function revokeGrantStatements(db: D1Database, grantId: string, now: numb
 }
 
 export async function revokeGrant(db: D1Database, grantId: string, now = Date.now()) {
-  await db.batch(revokeGrantStatements(db, grantId, now));
+  await batch(db, revokeGrantStatements(db, grantId, now));
 }

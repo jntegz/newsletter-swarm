@@ -3,9 +3,11 @@
 import { env } from 'cloudflare:test';
 import type { Me, SecondFactorStatus } from '@swarm/domain';
 import { describe, expect, it } from 'vitest';
+import type { ApiEnv } from '../src/env';
 import { sha256Hex } from '../src/lib/crypto';
-import { base32Decode, hotp, totpStep } from '../src/lib/mfa';
+import { base32Decode, hotp, issueRecoveryCodes, totpStep } from '../src/lib/mfa';
 import {
+  busyBatches,
   call,
   createChannel,
   json,
@@ -335,6 +337,22 @@ describe('recovery codes', () => {
       body: { code: codeA },
     });
     expect(reused.status).toBe(400);
+  });
+
+  it('are issued when the database is busy, as the factor is on by then', async () => {
+    const owner = await signIn();
+    const operatorId = owner.me.operator.id;
+    const codes = await issueRecoveryCodes(
+      { ...env, DB: busyBatches() } as unknown as ApiEnv,
+      operatorId,
+    );
+    expect(codes).toHaveLength(10);
+    const stored = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM recovery_codes WHERE operator_id = ?1',
+    )
+      .bind(operatorId)
+      .first<{ n: number }>();
+    expect(stored!.n).toBe(10);
   });
 
   it('limits wrong codes sent at the same time', async () => {

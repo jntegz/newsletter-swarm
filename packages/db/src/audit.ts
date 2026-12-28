@@ -1,6 +1,6 @@
 import { newId } from '@swarm/domain';
 import { canonicalJson, sha256Hex } from './crypto';
-import { all, appendToChain, first } from './index';
+import { all, appendToChain, first, run } from './index';
 
 export interface AuditInput {
   workspaceId: string;
@@ -65,27 +65,24 @@ export async function appendAudit(db: D1Database, input: AuditInput): Promise<vo
     };
     const prevHash = last?.hash ?? GENESIS;
     const hash = await eventHash(prevHash, row);
-    await db
-      .prepare(
-        `INSERT INTO audit_events (id, workspace_id, seq, actor_operator_id, action, target_type,
-             target_id, metadata_json, ip_prefix, created_at, prev_hash, hash)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
-      )
-      .bind(
-        newId('auditEvent'),
-        row.workspace_id,
-        row.seq,
-        row.actor_operator_id,
-        row.action,
-        row.target_type,
-        row.target_id,
-        row.metadata_json,
-        input.ipPrefix ?? null,
-        row.created_at,
-        prevHash,
-        hash,
-      )
-      .run();
+    await run(
+      db,
+      `INSERT INTO audit_events (id, workspace_id, seq, actor_operator_id, action, target_type,
+           target_id, metadata_json, ip_prefix, created_at, prev_hash, hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+      newId('auditEvent'),
+      row.workspace_id,
+      row.seq,
+      row.actor_operator_id,
+      row.action,
+      row.target_type,
+      row.target_id,
+      row.metadata_json,
+      input.ipPrefix ?? null,
+      row.created_at,
+      prevHash,
+      hash,
+    );
   });
 }
 

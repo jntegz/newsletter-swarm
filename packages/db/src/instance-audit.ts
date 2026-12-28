@@ -4,7 +4,7 @@
 // from there on. Concurrent writers race on the seq primary key and retry.
 import { newId } from '@swarm/domain';
 import { canonicalJson, sha256Hex } from './crypto';
-import { all, appendToChain, first } from './index';
+import { all, appendToChain, first, run } from './index';
 
 const GENESIS = '0'.repeat(64);
 
@@ -62,24 +62,21 @@ export async function appendInstanceAudit(
     };
     const prevHash = last?.hash ?? GENESIS;
     const hash = await instanceEventHash(prevHash, row);
-    await db
-      .prepare(
-        `INSERT INTO instance_audit_events (seq, id, actor_operator_id, action, metadata_json,
-             ip_prefix, created_at, prev_hash, hash)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
-      )
-      .bind(
-        row.seq,
-        newId('instanceAuditEvent'),
-        row.actor_operator_id,
-        row.action,
-        row.metadata_json,
-        input.ipPrefix ?? null,
-        row.created_at,
-        prevHash,
-        hash,
-      )
-      .run();
+    await run(
+      db,
+      `INSERT INTO instance_audit_events (seq, id, actor_operator_id, action, metadata_json,
+           ip_prefix, created_at, prev_hash, hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+      row.seq,
+      newId('instanceAuditEvent'),
+      row.actor_operator_id,
+      row.action,
+      row.metadata_json,
+      input.ipPrefix ?? null,
+      row.created_at,
+      prevHash,
+      hash,
+    );
   });
 }
 

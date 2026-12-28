@@ -1,6 +1,6 @@
 import { newId, type IdKind } from '@swarm/domain';
 
-export { all, first, run, toIso } from '@swarm/db';
+export { all, batch, first, run, toIso } from '@swarm/db';
 
 export const newIdFor = (kind: IdKind, now?: number) => newId(kind, now);
 
