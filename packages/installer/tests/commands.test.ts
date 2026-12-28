@@ -7,7 +7,7 @@ import { update } from '../src/commands/update';
 import { FakeTransport } from '../src/fake';
 import { MemoryStateStore } from '../src/state';
 import { INSTALL_STEPS, runSteps } from '../src/steps';
-import { answers, fakeRun } from './helpers';
+import { answers, fakeRun, renderedConfig } from './helpers';
 
 async function installed(argv: string[] = ['--dry-run']) {
   const store = new MemoryStateStore();
@@ -199,15 +199,11 @@ describe('update and enable', () => {
     expect(dlq).toBeGreaterThanOrEqual(0);
     expect(created).toBeLessThan(firstDeploy);
     // What wrangler deploys: capture and events on the public queue only, jobs consuming it.
-    const rendered = (worker: string) =>
-      [...transport.files].find(([path]) =>
-        path.endsWith(`workers/${worker}/wrangler.production.generated.jsonc`),
-      )?.[1] ?? '';
-    for (const worker of ['capture', 'events']) {
-      expect(rendered(worker)).toContain('"queue": "swarm-production-public"');
-      expect(rendered(worker)).not.toContain('JOBS_QUEUE');
+    for (const worker of ['capture', 'events'] as const) {
+      expect(renderedConfig(transport, worker)).toContain('"queue": "swarm-production-public"');
+      expect(renderedConfig(transport, worker)).not.toContain('JOBS_QUEUE');
     }
-    expect(rendered('jobs')).toMatch(
+    expect(renderedConfig(transport, 'jobs')).toMatch(
       /"queue": "swarm-production-public",[\s\S]*?"dead_letter_queue": "swarm-production-public-dlq"/,
     );
   });
@@ -339,11 +335,7 @@ describe('update and enable', () => {
     expect(transport.actions).toContain(
       'PUT api.cloudflare.com/client/v4/zones/zone-dry-run/custom_hostnames/fallback_origin  sites.example.com',
     );
-    const site =
-      [...transport.files.entries()].find(([k]) =>
-        /workers[\\/]site[\\/]wrangler\.production\.generated\.jsonc$/.test(k),
-      )?.[1] ?? '';
-    expect(site).toContain('"pattern": "*/*"');
+    expect(renderedConfig(transport, 'site')).toContain('"pattern": "*/*"');
     expect(transport.secrets.get('swarm-api')).toEqual(
       expect.arrayContaining(['CF_ZONE_ID', 'CF_API_TOKEN']),
     );

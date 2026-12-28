@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import type { Answers } from '../src/answers';
 import { createContext, parseArgs } from '../src/cli';
 import { FakeTransport, type FakeOptions } from '../src/fake';
+import { REPO_ROOT, generatedPath, type Worker } from '../src/paths';
 import { MemoryStateStore } from '../src/state';
 import { consoleUi, noPrompter } from '../src/ui';
 
@@ -12,6 +13,13 @@ export async function answers(overrides: Partial<Answers> = {}): Promise<Answers
   const base = JSON.parse(await readFile(fixture('answers.json'), 'utf8')) as Answers;
   return { ...base, ...overrides };
 }
+
+/**
+ * The production config wrangler deploys `worker` with, or '' when none was written. Found by the
+ * installer's own path, which has backslashes on Windows.
+ */
+export const renderedConfig = (transport: FakeTransport, worker: Worker) =>
+  transport.files.get(generatedPath(REPO_ROOT, worker, 'production')) ?? '';
 
 /** A run against the fake world, with no output. */
 export async function fakeRun(opts: {

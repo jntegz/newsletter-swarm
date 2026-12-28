@@ -1,5 +1,5 @@
 // The posts page: the archive and the calendar view, with past issues that must not look unsent.
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { expectAccessible, localSql, openMoreOptions } from './helpers';
 import { api, publication, shot, type Publication } from './screens';
 
@@ -40,6 +40,16 @@ const chip = (page: Page, label: string) =>
   page
     .getByRole('group', { name: 'Filter by status' })
     .getByRole('button', { name: new RegExp(`^${label}\\b`) });
+
+/**
+ * Drags an entry to another day, which is brought into view first. dragTo would scroll to it with
+ * the mouse button already down, and then the drag never starts. Whether it has to depends on the
+ * month: the two days can share a week or not.
+ */
+async function drag(entry: Locator, day: Locator, options: { force?: boolean } = {}) {
+  await day.scrollIntoViewIfNeeded();
+  await entry.dragTo(day, options);
+}
 
 async function openPosts(page: Page, channel: Publication) {
   await page.goto(`/dispatches?channel=${channel.id}`);
@@ -184,11 +194,10 @@ test.describe('calendar', () => {
     await expect(cell(page, nextMonth(21))).toContainText('Autumn plans');
 
     // Dragging a draft moves its planned date, and nothing else.
-    await page
-      .locator('li[data-kind="draft"]')
-      .filter({ hasText: 'Autumn plans' })
-      .first()
-      .dragTo(cell(page, nextMonth(25)));
+    await drag(
+      page.locator('li[data-kind="draft"]').filter({ hasText: 'Autumn plans' }).first(),
+      cell(page, nextMonth(25)),
+    );
     await expect(cell(page, nextMonth(25))).toContainText('Autumn plans');
     await expect.poll(async () => (await readPost(page, draft.id)).plannedDate).toBe(nextMonth(25));
     const moved = await readPost(page, draft.id);
@@ -200,7 +209,7 @@ test.describe('calendar', () => {
       .filter({ hasText: 'Going out on time' })
       .first();
     await expect(scheduledEntry).not.toHaveAttribute('draggable', 'true');
-    await scheduledEntry.dragTo(cell(page, nextMonth(26)), { force: true });
+    await drag(scheduledEntry, cell(page, nextMonth(26)), { force: true });
     await expect(cell(page, nextMonth(26))).not.toContainText('Going out on time');
     expect((await readPost(page, scheduled.id)).publishAt).toBe(sendsAt.toISOString());
 

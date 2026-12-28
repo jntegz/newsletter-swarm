@@ -15,7 +15,7 @@ import { DEPLOY_ORDER, scriptName, type Worker } from '../src/paths';
 import { MemoryStateStore } from '../src/state';
 import { INSTALL_STEPS, runSteps } from '../src/steps';
 import type { HttpRequest } from '../src/transport';
-import { fakeRun } from './helpers';
+import { fakeRun, renderedConfig } from './helpers';
 
 vi.mock('@swarm/tokens', async (original) => ({
   ...(await original<typeof Tokens>()),
@@ -138,9 +138,7 @@ describe('updating an install from before per-family link keys', () => {
       capture: NOW + 90 * DAY,
       site: NOW + 90 * DAY,
     });
-    const api = [...world.transport.files].find(([f]) =>
-      f.endsWith('workers/api/wrangler.production.generated.jsonc'),
-    )?.[1];
+    const api = renderedConfig(world.transport, 'api');
     expect(api).toContain('"LINK_SIGNING_MODE": "v2"');
     expect(api).toContain(`"LINK_LEGACY_CUTOFF": "${NOW}"`);
 
