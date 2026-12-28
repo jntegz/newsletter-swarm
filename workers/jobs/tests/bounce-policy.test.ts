@@ -256,6 +256,55 @@ describe('soft bounces', () => {
     expect(await status(r.memberId)).toBe('active');
   });
 
+  it('regression: a repeated or late delivery report leaves the count and a hold as they are', async () => {
+    const r = await reader();
+    await givePaidPlan(r.memberId, r.channelId);
+    const now = Date.now() - 10 * DAY;
+    const monday = await r.send(now);
+    const late = await r.send(now + 1000);
+    await applySesEvent(env.DB, delivered(monday), now + 2000);
+    for (let i = 1; i <= 3; i++) {
+      const at = now + i * DAY;
+      await applySesEvent(env.DB, bounce(await r.send(at), 'Transient', FULL), at + 1);
+    }
+    const state = async () => ({
+      streak: (await memberBounces(env.DB, r.workspaceId, r.to, now)).softStreak,
+      holds: (await listBounceHolds(env.DB, r.workspaceId, r.channelId)).length,
+    });
+    expect(await state()).toEqual({ streak: 3, holds: 1 });
+
+    // The service sends Monday's report again, and only now the one for the email after it.
+    expect(await applySesEvent(env.DB, delivered(monday), now + 4 * DAY)).toMatchObject({
+      handled: true,
+    });
+    await applySesEvent(env.DB, delivered(late), now + 4 * DAY);
+    expect(await state()).toEqual({ streak: 3, holds: 1 });
+    expect(await one('SELECT status FROM deliveries WHERE id = ?1', late)).toEqual({
+      status: 'delivered',
+    });
+
+    // A Direct Send counts the same way: its first report does, a repeat doesn't.
+    const direct = newId('directSend');
+    await env.DB.prepare(
+      `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, kind, status, created_at, sent_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, 'transactional', 'sent', ?5, ?5, ?5)`,
+    )
+      .bind(direct, r.workspaceId, r.channelId, r.memberId, now + 5 * DAY)
+      .run();
+    const report: SesEvent = { eventType: 'Delivery', mail: { tags: { direct_send: [direct] } } };
+    await applySesEvent(env.DB, report, now + 5 * DAY + 1);
+    expect(await state()).toEqual({ streak: 0, holds: 0 });
+    const again = now + 6 * DAY;
+    await applySesEvent(env.DB, bounce(await r.send(again), 'Transient', FULL), again + 1);
+    await env.DB.prepare(
+      'UPDATE bounce_states SET streak_sent_at = NULL WHERE workspace_id = ?1 AND email = ?2',
+    )
+      .bind(r.workspaceId, r.to)
+      .run();
+    await applySesEvent(env.DB, report, again + 2);
+    expect(await state()).toEqual({ streak: 1, holds: 0 });
+  });
+
   it('"N within D days" stops even with deliveries in between, and "never" never stops', async () => {
     const windowed = await reader();
     await saveBouncePolicy(

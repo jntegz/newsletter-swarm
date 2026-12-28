@@ -510,10 +510,12 @@ const isPaid = async (db: D1Database, workspaceId: string, email: string, now: n
 
 /**
  * A delivered email starts the soft streak again, and lets go of a hold that only soft bounces
- * made: the mailbox works again.
+ * made: the mailbox works again. A repeated report does neither, so run this before the statement
+ * that marks `send` delivered; nor does one about an email older than the last one counted.
  */
 export function deliveredStatement(
   db: D1Database,
+  send: { table: 'deliveries' | 'direct_sends'; id: string; sentAt: number | null },
   workspaceId: string,
   email: string,
   now: number,
@@ -527,9 +529,11 @@ export function deliveredStatement(
             held_days = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_days END,
             held_rule = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_rule END
       WHERE workspace_id = ?1 AND email = ?2
-        AND (soft_streak > 0 OR held_rule IN ('soft_streak', 'soft_window'))`,
+        AND (soft_streak > 0 OR held_rule IN ('soft_streak', 'soft_window'))
+        AND coalesce(streak_sent_at, 0) <= ?5
+        AND EXISTS (SELECT 1 FROM ${send.table} WHERE id = ?4 AND status = 'sent')`,
     )
-    .bind(workspaceId, email.toLowerCase(), now);
+    .bind(workspaceId, email.toLowerCase(), now, send.id, send.sentAt ?? now);
 }
 
 // ---- Preview and applying to past bounces --------------------------------------------------

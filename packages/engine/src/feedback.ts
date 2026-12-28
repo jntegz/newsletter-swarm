@@ -528,13 +528,19 @@ export async function applySesEvent(
 
   if (type === 'Delivery') {
     await db.batch([
+      // A delivered email starts the "in a row" count of soft bounces again.
+      deliveredStatement(
+        db,
+        { table: 'deliveries', id: delivery.id, sentAt: delivery.sent_at },
+        delivery.workspace_id,
+        delivery.email,
+        now,
+      ),
       db
         .prepare(
           `UPDATE deliveries SET status = 'delivered', delivered_at = coalesce(delivered_at, ?1) WHERE id = ?2 AND status = 'sent'`,
         )
         .bind(now, delivery.id),
-      // A delivered email starts the "in a row" count of soft bounces again.
-      deliveredStatement(db, delivery.workspace_id, delivery.email, now),
     ]);
     return { handled: true, kind: 'delivery' };
   }
@@ -669,7 +675,7 @@ async function rampCheck(
  * as for a Broadcast; Direct Sends have no Reputation Ramp.
  */
 async function directSendFor(db: D1Database, event: SesEvent): Promise<DirectSendContext | null> {
-  const select = `SELECT s.id, s.workspace_id, s.member_id, s.provider_message_id, m.email FROM direct_sends s
+  const select = `SELECT s.id, s.workspace_id, s.member_id, s.provider_message_id, s.sent_at, m.email FROM direct_sends s
        LEFT JOIN members m ON m.id = s.member_id`;
   const tagged = event.mail?.tags?.direct_send?.[0];
   const messageId = event.mail?.messageId;
@@ -693,17 +699,28 @@ async function applyDirectSendEvent(
   const send = await directSendFor(db, event);
   if (!send) return { handled: false };
   if (options.corroborate && !agrees(event, send)) return { handled: false, kind: 'ignored' };
-  const status = (to: string, from: string) =>
-    run(
-      db,
-      `UPDATE direct_sends SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status IN (${from})`,
-      to,
-      now,
-      send.id,
-    );
+  const statusStatement = (to: string, from: string) =>
+    db
+      .prepare(
+        `UPDATE direct_sends SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status IN (${from})`,
+      )
+      .bind(to, now, send.id);
+  const status = (to: string, from: string) => statusStatement(to, from).run();
   if (type === 'Delivery') {
-    await status('delivered', `'sent'`);
-    if (send.email) await deliveredStatement(db, send.workspace_id, send.email, now).run();
+    await db.batch([
+      ...(send.email
+        ? [
+            deliveredStatement(
+              db,
+              { table: 'direct_sends', id: send.id, sentAt: send.sent_at },
+              send.workspace_id,
+              send.email,
+              now,
+            ),
+          ]
+        : []),
+      statusStatement('delivered', `'sent'`),
+    ]);
     return { handled: true, kind: 'delivery' };
   }
   if (type === 'Reject') {
@@ -780,6 +797,7 @@ interface DirectSendContext {
   workspace_id: string;
   member_id: string | null;
   provider_message_id: string | null;
+  sent_at: number | null;
   email: string | null;
 }
 
