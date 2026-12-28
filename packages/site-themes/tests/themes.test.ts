@@ -23,7 +23,8 @@ function onDisk(id: string): Record<string, string> {
       const path = dir ? `${dir}/${name}` : name;
       if (statSync(join(THEMES, id, path)).isDirectory()) walk(path);
       else if (/\.(html|css|json)$/.test(name))
-        files[path] = readFileSync(join(THEMES, id, path), 'utf8');
+        // As committed, with LF: a Windows checkout can have CRLF.
+        files[path] = readFileSync(join(THEMES, id, path), 'utf8').replaceAll('\r\n', '\n');
     }
   };
   walk('');

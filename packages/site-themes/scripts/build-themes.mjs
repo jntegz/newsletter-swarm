@@ -11,6 +11,9 @@ const THEMES = fileURLToPath(new URL('../themes/', import.meta.url));
 const OUT = join(THEMES, 'generated.ts');
 const IDS = ['gate', 'letter', 'magazine', 'newspaper', 'launch', 'night', 'zine', 'brief'];
 
+/** A file as it is committed, with LF: a Windows checkout can have CRLF. */
+const readText = (path) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
+
 /** A theme's files, by their path inside the theme, in a stable order. */
 export function readTheme(id) {
   const root = join(THEMES, id);
@@ -19,8 +22,7 @@ export function readTheme(id) {
     for (const name of readdirSync(join(root, dir)).sort()) {
       const path = dir ? `${dir}/${name}` : name;
       if (statSync(join(root, path)).isDirectory()) walk(path);
-      else if (/\.(html|css|json)$/.test(name))
-        files[path] = readFileSync(join(root, path), 'utf8');
+      else if (/\.(html|css|json)$/.test(name)) files[path] = readText(join(root, path));
     }
   };
   walk('');
@@ -41,7 +43,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (process.argv.includes('--check')) {
     const current = (() => {
       try {
-        return readFileSync(OUT, 'utf8');
+        return readText(OUT);
       } catch {
         return '';
       }

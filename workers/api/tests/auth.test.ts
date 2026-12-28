@@ -203,29 +203,29 @@ describe('QuickPass', () => {
     expect(row?.n).toBe(5);
   });
 
-  it('rate limits by IP', async () => {
-    const ip = '203.0.113.99';
+  /**
+   * Asks from one address after another until one is refused. The limit is 10 a minute, and the
+   * local limiter starts again with every clock minute, so that can take twice as many.
+   */
+  async function untilRefused(ip: (i: number) => string) {
     const statuses: number[] = [];
-    for (let i = 0; i < 12; i++) {
+    while (statuses.length < 21 && !statuses.includes(429)) {
       const res = await call('POST', '/api/v1/auth/quickpass', {
         body: { email: uniqueEmail(), turnstileToken: 'x' },
-        ip,
+        ip: ip(statuses.length + 1),
       });
       statuses.push(res.status);
     }
-    expect(statuses).toContain(429);
+    return statuses;
+  }
+
+  it('rate limits by IP', async () => {
+    expect(await untilRefused(() => '203.0.113.99')).toContain(429);
+    expect(await untilRefused((i) => `203.0.113.${i}`)).not.toContain(429);
   });
 
   it('counts the addresses of one IPv6 network as one caller', async () => {
-    const statuses: number[] = [];
-    for (let i = 1; i <= 12; i++) {
-      const res = await call('POST', '/api/v1/auth/quickpass', {
-        body: { email: uniqueEmail(), turnstileToken: 'x' },
-        ip: `2001:db8:9:1::${i}`,
-      });
-      statuses.push(res.status);
-    }
-    expect(statuses).toContain(429);
+    expect(await untilRefused((i) => `2001:db8:9:1::${i}`)).toContain(429);
   });
 
   it("does not replace a signed-in operator's session with another address's link unless that address is confirmed", async () => {
