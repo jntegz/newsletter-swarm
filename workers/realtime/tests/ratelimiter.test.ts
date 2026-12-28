@@ -63,6 +63,17 @@ describe('RateLimiter', () => {
     });
   });
 
+  it('regression: a refused hit that opens a window does not make the alarm forget the count', async () => {
+    const stub = limiter('refused-first');
+    // A day, so the window can't end while the test runs.
+    const DAY = 24 * 60 * MINUTE;
+    const start = Date.now() - (Date.now() % DAY);
+    expect((await stub.hit(1, DAY, start - 1)).allowed).toBe(true);
+    expect((await stub.hit(1, DAY, start)).allowed).toBe(false);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await stub.hit(1, DAY, start + 1)).allowed).toBe(false);
+  });
+
   it('sets one alarm, not one per hit', async () => {
     const stub = limiter('alarms');
     const alarm = () => runInDurableObject(stub, (_, state) => state.storage.getAlarm());

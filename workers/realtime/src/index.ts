@@ -203,7 +203,8 @@ export class RateLimiter extends DurableObject {
     if (!state || start - state.start >= 2 * windowMs) {
       state = { start, current: 0, previous: 0 };
     } else if (start !== state.start) {
-      state = { start, current: 0, previous: state.current };
+      // forgetAt stays: this hit may be refused, and an alarm without it would forget the count.
+      state = { ...state, start, current: 0, previous: state.current };
     }
     const overlap = 1 - (now - start) / windowMs;
     const estimate = state.previous * overlap + state.current;
