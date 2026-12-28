@@ -48,8 +48,8 @@ const HOUR_MS = 60 * 60 * 1000;
  */
 const RETRY_AFTER_MS = [0, HOUR_MS, 4 * HOUR_MS, 12 * HOUR_MS];
 /**
- * How long a confirmation may go unanswered before its request is put back. A sign-up is mailed
- * after its visitor got their answer, and Cloudflare may stop the worker 30 seconds after that.
+ * How long a confirmation may go unanswered before that is written down. A sign-up is mailed after
+ * its visitor got their answer, and Cloudflare may stop the worker 30 seconds after that.
  */
 const UNANSWERED_MS = 15_000;
 /** New confirm requests per Member per day. */
@@ -373,6 +373,13 @@ export class ConfirmationMailError extends Error {
   }
 }
 
+/** When the cron finds a request due again whose `tries`-th send was made at `at` (SQL) and failed. */
+const dueAgain = (at: string, tries: string) =>
+  `${at} - ${REMINDER_AFTER_MS} + CASE ${tries} ${RETRY_AFTER_MS.map((ms, i) => `WHEN ${i + 1} THEN ${ms}`).join(' ')} ELSE ${RETRY_AFTER_MS.at(-1)} END`;
+/** What a confirmation that failed changes in its request (see putBack). */
+const FAILED_SQL = `last_sent_at = min(${dueAgain('last_sent_at', 'sent_count')}, created_at - 1),
+  reminded_at = NULL, unanswered_until = NULL`;
+
 /**
  * Puts a request back after a send that failed: `last_sent_at` moves to where the cron finds the
  * request due once the wait for its number of tries is over (sendGentleReminders), and a visitor
@@ -382,75 +389,65 @@ export class ConfirmationMailError extends Error {
  * one address can get hold whatever the provider says.
  *
  * Only the try made at `now` is put back, so running this twice, or after someone else sent it,
- * changes nothing. That is why a lost connection can simply be tried again. With `atLeast` the send
- * may still be going on, and the cron leaves it alone for that long. For a sign-up from days ago
- * that comes before the mark, so it then goes out as a reminder; someone coming back gets none, so
- * theirs keeps the mark and is due at once.
+ * changes nothing. That is why a lost connection can simply be tried again.
  */
 async function putBack(
   db: D1Database,
   requestId: string,
   now: number,
   what: 'confirmation' | 'reminder',
-  atLeast = 0,
 ): Promise<void> {
-  const waits = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i + 1} THEN ${ms}`).join(' ');
-  const due = (tries: string) =>
-    `?1 - ${REMINDER_AFTER_MS} + max(${atLeast}, CASE ${tries} ${waits} ELSE ${RETRY_AFTER_MS.at(-1)} END)`;
-  const unsent = `min(${due('sent_count')}, created_at - 1)`;
   const statement =
     what === 'confirmation'
-      ? `UPDATE confirm_requests
-            SET last_sent_at = ${atLeast ? `CASE kind WHEN 'subscribe' THEN ${due('sent_count')} ELSE ${unsent} END` : unsent},
-                reminded_at = NULL
+      ? `UPDATE confirm_requests SET ${FAILED_SQL}
           WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`
       : `UPDATE confirm_requests
-            SET last_sent_at = ${due('sent_count + 1')}, reminded_at = NULL, sent_count = sent_count + 1
+            SET last_sent_at = ${dueAgain('?1', 'sent_count + 1')}, reminded_at = NULL, sent_count = sent_count + 1
           WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`;
   await retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).run());
 }
 
 /**
  * Sends the confirmation claimed at `now`, and puts its request back when that fails. A slow mail
- * service is waited for, but after UNANSWERED_MS the request is already put back, for when no answer
- * can come any more: a worker that is stopped while it waits can't do that later, and the visitor
- * would hear nothing until the reminder. When the service takes it after all, it counts as sent,
- * unless someone tried again in the meantime.
+ * service is waited for, but after UNANSWERED_MS the request says until when an answer can come: a
+ * worker that is stopped while it waits can't put it back, and the visitor would hear nothing until
+ * the reminder. Once that time is over, the try counts as failed (sendGentleReminders).
  */
 async function sendOrPutBack(
   deps: AudienceDeps,
-  request: { id: string; tries: number; remindedAt: number | null },
+  requestId: string,
   now: number,
   compose: () => Promise<OutgoingMail>,
 ): Promise<void> {
   // Should this fail as well, the reminder still goes out REMINDER_AFTER_MS from now.
-  const back = (atLeast?: number) =>
-    putBack(deps.db, request.id, now, 'confirmation', atLeast).catch(() => undefined);
-  const early: Promise<void>[] = [];
-  const timer = setTimeout(() => early.push(back(ROUND_LIMIT_MS)), UNANSWERED_MS);
+  const unansweredUntil = (until: number | null) =>
+    retryRead(() =>
+      run(
+        deps.db,
+        `UPDATE confirm_requests SET unanswered_until = ?1
+          WHERE id = ?2 AND last_sent_at = ?3 AND confirmed_at IS NULL AND sent_count < ?4`,
+        until,
+        requestId,
+        now,
+        MAX_SENDS,
+      ),
+    ).catch(() => undefined);
+  let marked: Promise<unknown> | null = null;
+  const timer = setTimeout(() => {
+    marked = unansweredUntil(now + ROUND_LIMIT_MS);
+  }, UNANSWERED_MS);
   try {
     await deps.mail.send(await compose());
   } catch (error) {
-    await early[0];
-    await back();
+    await marked;
+    await putBack(deps.db, requestId, now, 'confirmation').catch(() => undefined);
     throw new ConfirmationMailError(error);
   } finally {
     clearTimeout(timer);
   }
-  if (!early.length) return;
-  await early[0];
-  // Goes by the row, not by what putting it back answered: that answer can be lost.
-  await retryRead(() =>
-    run(
-      deps.db,
-      `UPDATE confirm_requests SET last_sent_at = ?1, reminded_at = ?4
-        WHERE id = ?2 AND last_sent_at < ?1 AND sent_count = ?3 AND confirmed_at IS NULL`,
-      now,
-      request.id,
-      request.tries,
-      request.remindedAt,
-    ),
-  ).catch(() => undefined);
+  if (!marked) return;
+  await marked;
+  await unansweredUntil(null);
 }
 
 /**
@@ -476,19 +473,20 @@ export async function sendConfirmation(
     id: string;
     sent_count: number;
     last_sent_at: number;
-    reminded_at: number | null;
+    unanswered_until: number | null;
   }>(
     db,
-    `SELECT id, sent_count, last_sent_at, reminded_at FROM confirm_requests
+    `SELECT id, sent_count, last_sent_at, unanswered_until FROM confirm_requests
       WHERE member_id = ?1 AND kind = ?2 AND confirmed_at IS NULL AND expires_at > ?3
       ORDER BY created_at DESC LIMIT 1`,
     input.memberId,
     input.kind,
     now,
   );
-  if (open && (open.sent_count >= MAX_SENDS || open.last_sent_at > now - RESEND_INTERVAL_MS)) {
-    return 'rate_limited';
-  }
+  // One whose answer can't come any more never went out, as far as anyone knows.
+  const lost = !!open?.unanswered_until && open.unanswered_until <= now;
+  const recent = !!open && open.last_sent_at > now - RESEND_INTERVAL_MS && !lost;
+  if (open && (open.sent_count >= MAX_SENDS || recent)) return 'rate_limited';
   const requestId = open?.id ?? newIdFor('confirmRequest', now);
   try {
     // Both are conditional, on the last send or on there being no open request yet, so racing
@@ -496,7 +494,8 @@ export async function sendConfirmation(
     const claimed = open
       ? await first(
           db,
-          `UPDATE confirm_requests SET sent_count = sent_count + 1, last_sent_at = ?1, expires_at = ?2
+          `UPDATE confirm_requests SET sent_count = sent_count + 1, last_sent_at = ?1, expires_at = ?2,
+                  unanswered_until = NULL
             WHERE id = ?3 AND last_sent_at = ?4 RETURNING id`,
           now,
           expiresAt,
@@ -528,12 +527,7 @@ export async function sendConfirmation(
     await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
     throw error;
   }
-  const claimed = {
-    id: requestId,
-    tries: (open?.sent_count ?? 0) + 1,
-    remindedAt: open?.reminded_at ?? null,
-  };
-  await sendOrPutBack(deps, claimed, now, () =>
+  await sendOrPutBack(deps, requestId, now, () =>
     confirmationMail(deps, row, { requestId, kind: input.kind, reminder: false, expiresAt }),
   );
   return 'sent';
@@ -720,7 +714,8 @@ export async function leaveBeforeConfirming(
  *   - an open sign-up whose last send was REMINDER_AFTER_MS ago and whose Member is still pending:
  *     one reminder. Someone who unsubscribed gets no second mail about rejoining.
  * The reminder is claimed with a conditional UPDATE first, so a request is reminded at most once
- * even when two cron runs overlap.
+ * even when two cron runs overlap. Before that, a confirmation whose answer can't come any more
+ * (`unanswered_until`) is put back like one that failed.
  *
  * One address that fails doesn't stop the rest: it is put back for a later run, at most until
  * MAX_SENDS tries, and passed to `onError`. Returns the number sent.
@@ -732,6 +727,11 @@ export async function sendGentleReminders(
 ): Promise<number> {
   const { db } = deps;
   const now = clock(deps);
+  await run(
+    db,
+    `UPDATE confirm_requests SET ${FAILED_SQL} WHERE unanswered_until <= ?1 AND confirmed_at IS NULL`,
+    now,
+  );
   const due = await all<{ id: string; member_id: string; kind: ConfirmKind; unsent: number }>(
     db,
     `SELECT q.id, q.member_id, q.kind, q.last_sent_at < q.created_at AS unsent

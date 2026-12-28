@@ -926,12 +926,14 @@ table confirm_requests
   confirmed_at INTEGER
   expires_at INTEGER NOT NULL
   created_at INTEGER NOT NULL
+  unanswered_until INTEGER
   CHECK (kind IN ('subscribe', 'return'))
   fk form_id -> capture_forms(id) on delete set null on update no action
   fk channel_id -> channels(id) on delete cascade on update no action
   fk member_id -> members(id) on delete cascade on update no action
   index confirm_requests_by_member (member_id, created_at)
   index confirm_requests_open PARTIAL (last_sent_at)
+  index confirm_requests_unanswered PARTIAL (unanswered_until)
   index (pk) UNIQUE (id)
 table copilot_keys
   id TEXT PK1
@@ -1099,6 +1101,7 @@ table direct_sends
   updated_at INTEGER NOT NULL
   oauth_grant_id TEXT
   dispatch_id TEXT
+  delivered_at INTEGER
   CHECK (kind IN ('transactional', 'one_off'))
   CHECK (status IN ('queued', 'sent', 'delivered', 'bounced', 'complained', 'suppressed', 'failed'))
   fk dispatch_id -> dispatches(id) on delete set null on update no action
@@ -3931,6 +3934,7 @@ index cohort_samples_due: CREATE INDEX cohort_samples_due ON cohort_samples (dec
 index comp_grants_by_member: CREATE INDEX comp_grants_by_member ON comp_grants (member_id)
 index confirm_requests_by_member: CREATE INDEX confirm_requests_by_member ON confirm_requests (member_id, created_at)
 index confirm_requests_open: CREATE INDEX confirm_requests_open ON confirm_requests (last_sent_at) WHERE confirmed_at IS NULL AND reminded_at IS NULL
+index confirm_requests_unanswered: CREATE INDEX confirm_requests_unanswered ON confirm_requests (unanswered_until) WHERE unanswered_until IS NOT NULL
 index copilot_requests_by_operator: CREATE INDEX copilot_requests_by_operator ON copilot_requests (operator_id, created_at)
 index copilot_requests_by_workspace: CREATE INDEX copilot_requests_by_workspace ON copilot_requests (workspace_id, key_source, created_at)
 index coupons_code: CREATE UNIQUE INDEX coupons_code ON coupons (channel_id, code) WHERE status = 'active'

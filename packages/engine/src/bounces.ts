@@ -538,7 +538,7 @@ export function deliveredStatement(
                 WHERE e.workspace_id = ?1 AND e.email = ?2 AND e.kind = 'soft'
                   AND e.created_at > ?5
                   AND CASE WHEN e.send_id = ?4
-                      THEN e.created_at > coalesce(d.delivered_at,
+                      THEN e.created_at > coalesce(d.delivered_at, s.delivered_at,
                                             CASE WHEN s.status = 'delivered' THEN s.updated_at END)
                       ELSE coalesce(d.sent_at, s.sent_at, s.created_at, e.created_at) > ?5 END) n
         WHERE workspace_id = ?1 AND email = ?2 AND (soft_streak > n.later OR ${released})`,

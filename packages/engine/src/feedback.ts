@@ -707,10 +707,14 @@ async function applyDirectSendEvent(
   if (!send) return { handled: false };
   if (options.corroborate && !agrees(event, send)) return { handled: false, kind: 'ignored' };
   // An event can be here before the api has saved the provider's answer: the send is 'queued' then.
+  // One delivered before delivered_at existed (0162) has that time in updated_at: it moves over.
   const statusStatement = (to: string, from: string) =>
     db
       .prepare(
-        `UPDATE direct_sends SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('queued', ${from})`,
+        `UPDATE direct_sends SET status = ?1, updated_at = ?2,
+                delivered_at = coalesce(delivered_at, CASE WHEN status = 'delivered' THEN updated_at
+                                                           WHEN ?1 = 'delivered' THEN ?2 END)
+          WHERE id = ?3 AND status IN ('queued', ${from})`,
       )
       .bind(to, now, send.id);
   const status = (to: string, from: string) => statusStatement(to, from).run();
@@ -730,6 +734,13 @@ async function applyDirectSendEvent(
             ),
           ]
         : []),
+      // Blocked at first and taken later: the status stays, as for a post.
+      db
+        .prepare(
+          `UPDATE direct_sends SET delivered_at = ?1
+            WHERE id = ?2 AND delivered_at IS NULL AND status NOT IN ('queued', 'sent', 'delivered')`,
+        )
+        .bind(now, send.id),
       statusStatement('delivered', `'sent'`),
     ]);
     return { handled: true, kind: 'delivery' };

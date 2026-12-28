@@ -2150,7 +2150,7 @@ export async function buildMemberExport(
       ),
       directEmails: await rows(
         'directEmails',
-        `SELECT kind, status, created_at, sent_at FROM direct_sends WHERE member_id = ?1
+        `SELECT kind, status, created_at, sent_at, delivered_at FROM direct_sends WHERE member_id = ?1
           ORDER BY created_at DESC, id`,
         id,
       ),

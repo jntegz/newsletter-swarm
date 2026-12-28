@@ -412,23 +412,35 @@ describe('soft bounces', () => {
       return [bounce(id, 'Transient', BLOCK), delivered(id), bounce(id, 'Transient', FULL)];
     });
 
-    // And for Direct Sends.
-    const direct = await readerAtHold(async (r, at) => {
-      const id = newId('directSend');
-      await env.DB.prepare(
-        `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, kind, status, created_at, sent_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'transactional', 'sent', ?5, ?5, ?5)`,
-      )
-        .bind(id, r.workspaceId, r.channelId, r.memberId, at)
-        .run();
-      const mail = { tags: { direct_send: [id] } };
-      return [
-        { eventType: 'Delivery', mail },
-        { ...bounce(id, 'Transient', FULL), mail },
-      ];
-    });
+    // And for Direct Sends: returned, turned away at first, and turned away in the end. The last
+    // one was delivered before Swarm kept the time of that (0162).
+    const direct = (reports: ('delivered' | 'full' | 'block')[], status = 'sent') =>
+      readerAtHold(async (r, at) => {
+        const id = newId('directSend');
+        await env.DB.prepare(
+          `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, kind, status, created_at, sent_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, 'transactional', ?6, ?5, ?5, ?5)`,
+        )
+          .bind(id, r.workspaceId, r.channelId, r.memberId, at, status)
+          .run();
+        const mail = { tags: { direct_send: [id] } };
+        const events: Record<(typeof reports)[number], SesEvent> = {
+          delivered: { eventType: 'Delivery', mail },
+          full: { ...bounce(id, 'Transient', FULL), mail },
+          block: { ...bounce(id, 'Transient', BLOCK), mail },
+        };
+        return reports.map((report) => events[report]);
+      });
+    const all = {
+      returned,
+      refused,
+      directReturned: await direct(['delivered', 'full']),
+      directRefused: await direct(['block', 'delivered', 'full']),
+      directBlocked: await direct(['delivered', 'full', 'block']),
+      directBefore: await direct(['delivered', 'full', 'block'], 'delivered'),
+    };
     const kept = { streak: 1, held: ['soft_window'] };
-    expect({ returned, refused, direct }).toEqual({ returned: kept, refused: kept, direct: kept });
+    expect(all).toEqual(Object.fromEntries(Object.keys(all).map((name) => [name, kept])));
   });
 
   it('a soft bounce before the email got through doesn’t count, however often that is reported', async () => {
