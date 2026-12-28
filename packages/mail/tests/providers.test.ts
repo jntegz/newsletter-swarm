@@ -1,5 +1,5 @@
 // What every provider client shares: a time limit on each request, and one request for many emails.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MailgunClient,
   MailgunMail,
@@ -108,6 +108,67 @@ describe('Resend: a send without a clear answer', () => {
     }) as typeof fetch);
     await expect(resend.send(mail(1))).rejects.toMatchObject({ retryable: false });
     expect(calls).toBe(1);
+  });
+});
+
+describe('Resend: a send whose first request is still running', () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** Loses the first answer, then gives these, the last one from then on. */
+  const answering = (...answers: (() => Response)[]) => {
+    const calls: { key: string | undefined; body: string }[] = [];
+    const { resend } = clients((async (_input: unknown, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      calls.push({ key: headers['idempotency-key'], body: String(init?.body) });
+      if (calls.length === 1) throw new TypeError('Network connection lost.');
+      return answers[Math.min(calls.length - 2, answers.length - 1)]!();
+    }) as typeof fetch);
+    return { calls, resend };
+  };
+  const refusal = (status: number, name: string) => () =>
+    Response.json({ name, message: name }, { status });
+  const running = refusal(409, 'concurrent_idempotent_requests');
+  const accepted = () => Response.json({ data: [{ id: 'em_1' }, { id: 'em_2' }] });
+
+  it('regression: is asked again until Resend says what became of it, so nobody is mailed twice', async () => {
+    vi.useFakeTimers();
+    const { calls, resend } = answering(
+      running,
+      refusal(429, 'rate_limit_exceeded'),
+      running,
+      accepted,
+    );
+    const sent = resend.sendMany!([mail(1), mail(2)]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await sent).toEqual([{ messageId: 'em_1' }, { messageId: 'em_2' }]);
+    expect(calls).toHaveLength(5);
+    // The same request each time: with another key or other links it would be a new email.
+    expect(new Set(calls.map((call) => JSON.stringify(call))).size).toBe(1);
+  });
+
+  it('is given up after a minute, as a retryable failure', async () => {
+    vi.useFakeTimers();
+    const { calls, resend } = answering(running);
+    const started = Date.now();
+    const failed = resend.sendMany!([mail(1), mail(2)]).then(
+      () => null,
+      (error: unknown) => ({ error, after: Date.now() - started }),
+    );
+    await vi.advanceTimersByTimeAsync(120_000);
+    const { error, after } = (await failed)!;
+    expect(error).toMatchObject({ code: 'concurrent_idempotent_requests', retryable: true });
+    expect(after).toBeGreaterThan(45_000);
+    expect(after).toBeLessThanOrEqual(60_000);
+    expect(calls.length).toBeLessThan(12);
+  });
+
+  it('is not asked about again once Resend refused it', async () => {
+    vi.useFakeTimers();
+    const { calls, resend } = answering(running, refusal(422, 'validation_error'));
+    const failed = resend.send(mail(1)).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await failed).toMatchObject({ status: 422, retryable: false });
+    expect(calls).toHaveLength(3);
   });
 });
 

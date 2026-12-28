@@ -107,6 +107,16 @@ function resendBody(input: ResendEmail): Record<string, unknown> {
 /** No answer, or a server error: the request may have been carried out all the same. */
 const isUnclear = (error: unknown) => !(error instanceof MailProviderError) || error.status >= 500;
 
+/** An answer about the repeated request alone: the first may still be running, or have gone out. */
+const isAskAgain = (error: unknown) =>
+  error instanceof ResendError &&
+  (error.code === 'concurrent_idempotent_requests' || (error.status === 429 && !error.quota));
+
+/** How long to keep asking what became of a send, and the waits in between. */
+const SETTLE_MS = 60_000;
+const FIRST_WAIT_MS = 1_000;
+const LONGEST_WAIT_MS = 10_000;
+
 interface ResendRecord {
   record?: string;
   name?: string;
@@ -271,16 +281,29 @@ export class ResendClient implements DomainIdentities {
   /**
    * A send. Without a clear answer it is made again once, at once and unchanged: Resend answers a
    * repeated key with what the first request did. The send pipeline's own retry can't do that,
-   * because it signs new links and so sends a new email.
+   * because it signs new links and so sends a new email. So while Resend can't say yet (the first
+   * request is still running, or there are too many requests), it is asked again for a while.
    */
   private async post<T>(path: string, body: unknown, idempotencyKey?: string): Promise<T> {
     if (!idempotencyKey) return this.request<T>('POST', path, body);
     const headers = { 'idempotency-key': idempotencyKey.slice(0, 256) };
+    const ask = () => this.request<T>('POST', path, body, headers);
     try {
-      return await this.request<T>('POST', path, body, headers);
+      return await ask();
     } catch (error) {
       if (!isUnclear(error)) throw error;
-      return this.request<T>('POST', path, body, headers);
+    }
+    const until = Date.now() + SETTLE_MS;
+    let waiting = false;
+    for (let wait = FIRST_WAIT_MS; ; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
+      try {
+        return await ask();
+      } catch (error) {
+        waiting ||= isAskAgain(error);
+        const settled = !isAskAgain(error) && !(waiting && isUnclear(error));
+        if (settled || Date.now() + wait > until) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
 
