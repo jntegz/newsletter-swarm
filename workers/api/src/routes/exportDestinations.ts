@@ -26,6 +26,7 @@ import {
 import {
   feedProblemSql,
   ExportTargetError,
+  keepScopeStatement,
   testExportTarget,
   webhookUrlProblem,
   type ExportCursor,
@@ -366,8 +367,7 @@ exportDestinations.openapi(
     }
     const resume = input.status === 'active' && row.status !== 'active';
     const now = Date.now();
-    await run(
-      e.DB,
+    const update = e.DB.prepare(
       `UPDATE export_destinations SET config_json = ?1, credentials_enc = ?2, schedule = ?3,
           status = ?4, last_run_at = CASE WHEN ?5 = 1 THEN NULL ELSE last_run_at END,
           failure_count = CASE WHEN ?5 = 1 THEN 0 ELSE failure_count END, updated_at = ?6,
@@ -375,6 +375,7 @@ exportDestinations.openapi(
           confirmed_at = CASE WHEN ?8 = 1 THEN ?6 ELSE confirmed_at END,
           scope_json = ?10, scope_legacy = CASE WHEN ?11 = 1 THEN 0 ELSE scope_legacy END
         WHERE id = ?7`,
+    ).bind(
       JSON.stringify(config),
       credentials,
       input.schedule ?? row.schedule,
@@ -386,6 +387,12 @@ exportDestinations.openapi(
       access.auth.operatorId,
       JSON.stringify(scope),
       input.scope ? 1 : 0,
+    );
+    // Who the events so far went out for is only known until the scope changes.
+    await e.DB.batch(
+      scope.members === currentScope.members
+        ? [update]
+        : [keepScopeStatement(e.DB, destinationId, now), update],
     );
     await appendAudit(e.DB, {
       workspaceId: access.workspaceId,

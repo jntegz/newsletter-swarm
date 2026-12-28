@@ -450,24 +450,43 @@ async function confirmedSince(
 }
 
 /**
- * Where `confirmed` starts for a destination without it. Nobody has been passed over by one that
- * is new, or that wrote everybody's events so far. One from before `confirmed` existed passed
- * whoever wasn't subscribed when it wrote its last event, so it goes by the time of that one,
- * which a failed run or a pause doesn't change. Someone who confirmed moments before that run can
- * get their events twice, once.
+ * For a destination that passed events before `confirmed` and `everyone` were kept: writes down who
+ * they went out for, going by the scope it still has. Run it before changing that scope. With 'all'
+ * they went out for everybody. With 'active' it passed whoever wasn't subscribed when it wrote its
+ * last event, so `confirmed` starts at the time of that one, which a failed run or a pause doesn't
+ * change; someone who confirmed moments before that run can get their events twice, once.
  */
-async function firstConfirmedCursor(
+export function keepScopeStatement(
   db: D1Database,
-  cursor: ExportCursor,
-  settled: number,
-): Promise<number> {
-  if (!cursor.events || cursor.everyone) return settled;
-  const event = await first<{ created_at: number }>(
-    db,
-    'SELECT created_at FROM member_events WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1',
-    cursor.events,
-  );
-  return event?.created_at ?? settled;
+  destinationId: string,
+  now: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE export_destinations SET cursor_json =
+              CASE json_extract(scope_json, '$.members') WHEN 'all'
+              THEN json_set(cursor_json, '$.everyone',
+                            json_array(json_array(0, json_extract(cursor_json, '$.events'))))
+              ELSE json_set(cursor_json, '$.confirmed',
+                            coalesce((SELECT e.created_at FROM member_events e
+                                       WHERE e.seq <= json_extract(cursor_json, '$.events')
+                                       ORDER BY e.seq DESC LIMIT 1), ?2)) END
+        WHERE id = ?1 AND json_extract(cursor_json, '$.events') > 0
+          AND json_extract(cursor_json, '$.confirmed') IS NULL
+          AND json_extract(cursor_json, '$.everyone') IS NULL`,
+    )
+    .bind(destinationId, now - EXPORT_SETTLE_MS);
+}
+
+/** The destination's cursor, with who its events went out for. */
+async function loadCursor(db: D1Database, row: DestinationRow, now: number): Promise<ExportCursor> {
+  const cursor = JSON.parse(row.cursor_json) as ExportCursor;
+  if (!cursor.events || cursor.confirmed !== undefined || cursor.everyone) return cursor;
+  const [, stored] = await db.batch<{ cursor_json: string }>([
+    keepScopeStatement(db, row.id, now),
+    db.prepare('SELECT cursor_json FROM export_destinations WHERE id = ?1').bind(row.id),
+  ]);
+  return JSON.parse(stored?.results[0]?.cursor_json ?? row.cursor_json) as ExportCursor;
 }
 
 /** Writes what changed since the cursor. Returns the number of objects written. */
@@ -481,7 +500,7 @@ export async function runExportDestination(
     ...config,
     sign: (request) => deps.vault.sign(row.id, request),
   };
-  const cursor = JSON.parse(row.cursor_json) as ExportCursor;
+  const cursor = await loadCursor(deps.db, row, now);
   const settled = now - EXPORT_SETTLE_MS;
   const save = () =>
     run(
@@ -573,7 +592,8 @@ export async function runExportDestination(
   }
 
   const passed = cursor.events ?? 0;
-  if (!everyone) cursor.confirmed ??= await firstConfirmedCursor(deps.db, cursor, settled);
+  // Absent: it is new, or everything it passed went out for everybody. Nobody was passed over.
+  if (!everyone) cursor.confirmed ??= settled;
   // Also with 'all' after 'active': people passed over then may only confirm now.
   for (let n = 0; n < MAX_OBJECTS_PER_STREAM && (cursor.confirmed ?? settled) < settled; n++) {
     const page = await confirmedSince(deps.db, row.channel_id, cursor, settled);
@@ -591,8 +611,7 @@ export async function runExportDestination(
     if (page.events.length) await save();
   }
   if (everyone) {
-    // Before this was kept, a destination that never passed anybody over wrote all it passed.
-    cursor.everyone ??= cursor.confirmed === undefined ? [[0, passed]] : [];
+    cursor.everyone ??= [];
     if (cursor.everyone.at(-1)?.[1] !== passed) cursor.everyone.push([passed, passed]);
   }
   const passTo = (seq: number) => {

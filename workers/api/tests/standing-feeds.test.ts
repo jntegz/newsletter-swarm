@@ -4,13 +4,17 @@
 // behind it keeps the role; the rest of the team is told where data now goes.
 // S04-X-V-feed-activation-gate (local part), S04-P1-V-demotion-key-invite, S04-P1-V-role-grant-matrix.
 import { env } from 'cloudflare:test';
-import type {
-  ApiKey,
-  ExportDestination,
-  SeatRole,
-  WebhookEndpoint,
-  WebhookEndpointWithSecret,
+import {
+  EXPORT_SETTLE_MS,
+  newId,
+  type ApiKey,
+  type ExportDestination,
+  type ExportScope,
+  type SeatRole,
+  type WebhookEndpoint,
+  type WebhookEndpointWithSecret,
 } from '@swarm/domain';
+import { DESTINATION_COLUMNS, runExportDestination, type DestinationRow } from '@swarm/engine';
 import { DevMailbox } from '@swarm/mail';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../src/lib/crypto';
@@ -274,6 +278,170 @@ describe('what an export destination sends (S04-P5-V-destination-scope)', () => 
       scope: { members: 'active', fields: ['city'] },
       legacyScope: false,
     });
+  });
+});
+
+describe('changing who a destination sends that ran before it kept track of that', () => {
+  const HOUR = 60 * 60_000;
+
+  /** A destination that sent `members` so far, as the version before left it, and two people. */
+  async function before(members: ExportScope['members']) {
+    const a = await freshFactor(await admin());
+    const channel = (await createChannel(owner)).id;
+    const added = await call('POST', `/api/v1/channels/${channel}/export-destinations`, {
+      cookie: a.cookie,
+      body: destinationBody(members),
+    });
+    const { id } = (await json<{ data: ExportDestination }>(added)).data;
+    const start = Date.now() - 10 * HOUR;
+    const events = async (memberId: string, at: number, ...types: string[]) => {
+      for (const type of types) {
+        await env.DB.prepare(
+          `INSERT INTO member_events (channel_id, member_id, type, payload_json, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5)`,
+        )
+          .bind(channel, memberId, type, '{"status":"pending"}', at)
+          .run();
+      }
+    };
+    const member = async (status: 'active' | 'pending') => {
+      const memberId = newId('member');
+      await env.DB.prepare(
+        `INSERT INTO members (id, channel_id, email, status, confirmed_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)`,
+      )
+        .bind(
+          memberId,
+          channel,
+          uniqueEmail('m'),
+          status,
+          status === 'active' ? start : null,
+          start,
+        )
+        .run();
+      return memberId;
+    };
+    const subscribed = await member('active');
+    const waiting = await member('pending');
+    await events(subscribed, start, 'member_joined', 'confirmed', 'first');
+    await events(waiting, start, 'member_joined', 'first');
+    // What the version before kept: how far it got, not for whom.
+    await env.DB.prepare(
+      `UPDATE export_destinations SET scope_json = ?1, scope_legacy = 0,
+              cursor_json = json_object('members', ?2, 'membersId', 'mem_z',
+                                        'events', (SELECT max(seq) FROM member_events))
+        WHERE id = ?3`,
+    )
+      .bind(JSON.stringify({ members, fields: [] }), start, id)
+      .run();
+    const setScope = async (to: ExportScope['members']) => {
+      const res = await call('PATCH', `/api/v1/export-destinations/${id}`, {
+        cookie: a.cookie,
+        body: { scope: { members: to, fields: [] } },
+      });
+      expect(res.status).toBe(200);
+    };
+    const confirm = async (at: number) => {
+      await env.DB.prepare(
+        "UPDATE members SET status = 'active', confirmed_at = ?1, updated_at = ?1 WHERE id = ?2",
+      )
+        .bind(at, waiting)
+        .run();
+      await events(waiting, at, 'confirmed');
+    };
+    /** Runs it at `at`; `onPut` can answer for the bucket. Returns the events written. */
+    const run = async (
+      at: number,
+      onPut: (path: string) => Promise<number> = () => Promise.resolve(200),
+    ) => {
+      const row = await env.DB.prepare(
+        `SELECT ${DESTINATION_COLUMNS} FROM export_destinations WHERE id = ?1`,
+      )
+        .bind(id)
+        .first<DestinationRow>();
+      const lines: string[] = [];
+      await runExportDestination(
+        {
+          db: env.DB,
+          vault: {
+            fields: () => Promise.reject(new Error('no fields in this scope')),
+            sign: (_, { key }) =>
+              Promise.resolve({ url: `https://s3.example/${key}`, headers: [] }),
+          },
+          fetch: async (url, init) => {
+            const status = await onPut(new URL(url).pathname);
+            if (status === 200 && url.includes('/events/')) {
+              lines.push(...(init.body as string).trim().split('\n'));
+            }
+            return new Response(null, { status });
+          },
+        },
+        row!,
+        at,
+      );
+      return lines
+        .map((line) => JSON.parse(line) as { memberId: string; type: string })
+        .map((e) => `${e.type} ${e.memberId === waiting ? 'waiting' : 'subscribed'}`)
+        .sort();
+    };
+    return { start, waiting, events, setScope, confirm, run };
+  }
+
+  it('regression: narrowing sends nobody’s events a second time', async () => {
+    const d = await before('all');
+    await d.setScope('active');
+    await d.events(d.waiting, d.start + HOUR, 'second');
+    await d.confirm(d.start + 2 * HOUR);
+    // What everyone's part had is out already; only what came since then follows.
+    expect(await d.run(d.start + 3 * HOUR)).toEqual(['confirmed waiting', 'second waiting']);
+    expect(await d.run(d.start + 4 * HOUR)).toEqual([]);
+  });
+
+  it('regression: widening leaves out nobody it had passed over', async () => {
+    const d = await before('active');
+    await d.setScope('all');
+    await d.events(d.waiting, d.start + HOUR, 'second');
+    expect(await d.run(d.start + 2 * HOUR)).toEqual(['second waiting']);
+    await d.confirm(d.start + 3 * HOUR);
+    expect(await d.run(d.start + 4 * HOUR)).toEqual([
+      'confirmed waiting',
+      'first waiting',
+      'member_joined waiting',
+    ]);
+    expect(await d.run(d.start + 5 * HOUR)).toEqual([]);
+  });
+
+  it('there and back again before the next run changes nothing', async () => {
+    const d = await before('active');
+    await d.setScope('all');
+    await d.setScope('active');
+    await d.confirm(d.start + HOUR);
+    expect(await d.run(d.start + 2 * HOUR)).toEqual([
+      'confirmed waiting',
+      'first waiting',
+      'member_joined waiting',
+    ]);
+    expect(await d.run(d.start + 3 * HOUR)).toEqual([]);
+  });
+
+  it('regression: also when a run under way then writes the scope it started with', async () => {
+    const d = await before('all');
+    await env.DB.prepare('UPDATE members SET updated_at = ?1 WHERE id = ?2')
+      .bind(d.start + 1, d.waiting)
+      .run();
+    await d.events(d.waiting, d.start + 1, 'second');
+    // Someone narrows it between the first object and the second, which the bucket refuses.
+    const failing = d.run(d.start + HOUR, async (path) => {
+      if (path.includes('/events/')) return 403;
+      await d.setScope('active');
+      return 200;
+    });
+    await expect(failing).rejects.toThrow();
+    await d.confirm(d.start + 2 * HOUR);
+    expect(await d.run(d.start + 2 * HOUR + 2 * EXPORT_SETTLE_MS)).toEqual([
+      'confirmed waiting',
+      'second waiting',
+    ]);
   });
 });
 
