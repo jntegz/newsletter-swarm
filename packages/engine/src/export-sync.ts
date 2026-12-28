@@ -15,6 +15,8 @@
  *                                                          and the decrypted profile fields the
  *                                                          scope picks
  *     events/<seq, 12 digits>.jsonl                        new member_events
+ *     events/<seq>-confirmed-<ms, 13 digits>.jsonl         earlier events of people who confirmed
+ *                                                          since (members 'active' only)
  *     deletions/<seq, 12 digits>.jsonl                     member.deleted (erasures), ids only;
  *                                                          `memberId` matches `id` in members/
  *   What is sent follows the destination's scope (`scope_json`, ExportScope in p7-privacy.ts). With
@@ -28,11 +30,14 @@
  *   copies on its request (privacy.ts). A deleted Channel's destinations don't run.
  *   An object's name is the cursor it starts from, so a retried run rewrites the same objects.
  *   The cursor moves after each object is written. Rows newer than EXPORT_SETTLE_MS are left for
- *   the next run: a Member written meanwhile is not missed, and someone who confirms within that
- *   minute still has their earlier events sent. Events are read by seq alone, up to the first one
- *   that is too new, so one stamped earlier than its neighbours is never jumped over. A page with
- *   nothing to send moves the cursor too, or a quiet Channel would read everyone else's events
- *   again on each run.
+ *   the next run, so a Member written meanwhile is not missed. Events are read by seq alone, up to
+ *   the first one that is too new, so one stamped earlier than its neighbours is never jumped
+ *   over. A page with nothing to send moves the cursor too, or a quiet Channel would read everyone
+ *   else's events again on each run.
+ *   With members 'active', that passes events of people who haven't confirmed yet. `confirmed`
+ *   says who counts as subscribed: a confirmation after it doesn't yet. Each run first moves it,
+ *   sending what those people did while they were pending, so every event is sent once. Of
+ *   someone who left and came back, what happened while they were gone can be left out.
  * - A failed run sets `failing` with the error and is retried on the next due run; a success sets
  *   `active` again. Paused destinations are skipped.
  */
@@ -86,6 +91,11 @@ export interface ExportCursor {
   membersId?: string;
   /** member_events.seq of the last event written. */
   events?: number;
+  /**
+   * confirmed_at (ms) up to which people who confirmed had their earlier events written. Absent
+   * with members 'all', where nobody is passed over, and before it existed.
+   */
+  confirmed?: number;
   /** platform_events.seq of the last member.deleted written. */
   deletions?: number;
 }
@@ -293,10 +303,11 @@ export interface DestinationRow {
   status: 'active' | 'paused' | 'failing';
   failure_count: number;
   scope_json: string;
+  last_run_at: number | null;
 }
 
 export const DESTINATION_COLUMNS =
-  'id, workspace_id, channel_id, config_json, credentials_enc, schedule, cursor_json, status, failure_count, scope_json';
+  'id, workspace_id, channel_id, config_json, credentials_enc, schedule, cursor_json, status, failure_count, scope_json, last_run_at';
 
 /**
  * The jobs worker's vault, for a destination's runs: its encrypted fields and its signed
@@ -333,6 +344,28 @@ interface MemberLine {
   tracking_opt_out_at: number | null;
 }
 
+interface EventLine {
+  seq: number;
+  member_id: string;
+  type: string;
+  payload_json: string;
+  created_at: number;
+}
+
+const eventLines = (events: EventLine[]) =>
+  events
+    .map(
+      (e) =>
+        `${JSON.stringify({
+          seq: e.seq,
+          memberId: e.member_id,
+          type: e.type,
+          payload: JSON.parse(e.payload_json) as unknown,
+          createdAt: toIso(e.created_at),
+        })}\n`,
+    )
+    .join('');
+
 const iso = (ms: number | null) => (ms === null ? null : toIso(ms));
 const pad = (n: number, width: number) => String(n).padStart(width, '0');
 
@@ -358,6 +391,51 @@ async function settledSeq(
     channelId,
   );
   return row?.seq ?? from;
+}
+
+/**
+ * One page of people who confirmed after `after`, at most until `settled`: how far the page goes,
+ * and what they did up to event `passed` while they were pending. Only a first confirmation: before
+ * any other, a person was subscribed for a time and those events have been sent.
+ */
+async function confirmedSince(
+  db: D1Database,
+  channelId: string,
+  after: number,
+  settled: number,
+  passed: number,
+): Promise<{ upTo: number; events: EventLine[] }> {
+  // updated_at is never before confirmed_at, and is what the index is on (+status keeps it to that).
+  const confirmed = `m.channel_id = ?1 AND +m.status = 'active' AND m.updated_at > ?2
+                     AND m.confirmed_at > ?2 AND m.confirmed_at <= ?3`;
+  const last = await first<{ confirmed_at: number }>(
+    db,
+    `SELECT m.confirmed_at FROM members m WHERE ${confirmed}
+      ORDER BY m.confirmed_at LIMIT 1 OFFSET ?4`,
+    channelId,
+    after,
+    settled,
+    CHUNK - 1,
+  );
+  const upTo = last?.confirmed_at ?? settled;
+  const events = await all<EventLine>(
+    db,
+    `SELECT e.seq, e.member_id, e.type, e.payload_json, e.created_at
+       FROM members m CROSS JOIN member_events e ON e.member_id = m.id
+      WHERE ${confirmed} AND +e.seq <= ?4
+        AND EXISTS (SELECT 1 FROM member_events j
+                     WHERE j.member_id = m.id AND j.type = 'member_joined'
+                       AND json_extract(j.payload_json, '$.status') = 'pending')
+        AND NOT EXISTS (SELECT 1 FROM member_events c
+                         WHERE c.member_id = m.id AND c.type = 'confirmed'
+                           AND c.created_at < m.confirmed_at)
+      ORDER BY e.seq`,
+    channelId,
+    after,
+    upTo,
+    passed,
+  );
+  return { upTo, events };
 }
 
 /** Writes what changed since the cursor. Returns the number of objects written. */
@@ -462,46 +540,58 @@ export async function runExportDestination(
     written++;
   }
 
+  if (everyone) delete cursor.confirmed;
+  else {
+    const passed = cursor.events ?? 0;
+    // Nothing was passed yet on a first run. Before `confirmed` existed, the last run decided who
+    // was subscribed.
+    cursor.confirmed ??= (passed ? row.last_run_at : null) ?? settled;
+    for (let n = 0; n < MAX_OBJECTS_PER_STREAM && cursor.confirmed < settled; n++) {
+      const page = await confirmedSince(deps.db, row.channel_id, cursor.confirmed, settled, passed);
+      if (page.events.length) {
+        await put(
+          target,
+          `${config.prefix}events/${pad(passed, 12)}-confirmed-${pad(cursor.confirmed, 13)}.jsonl`,
+          eventLines(page.events),
+          deps.fetch,
+        );
+        written++;
+      }
+      cursor.confirmed = page.upTo;
+      // Otherwise saved with the next object: looking again finds nobody new.
+      if (page.events.length) await save();
+    }
+  }
+
   const upTo = await settledSeq(deps.db, row.channel_id, cursor.events ?? 0, settled);
   for (let n = 0; n < MAX_OBJECTS_PER_STREAM; n++) {
     const from = cursor.events ?? 0;
     if (from >= upTo) break;
-    const events = await all<{
-      seq: number;
-      member_id: string;
-      type: string;
-      payload_json: string;
-      created_at: number;
-    }>(
+    const events = await all<EventLine>(
       deps.db,
       `SELECT seq, member_id, type, payload_json, created_at FROM member_events e
         WHERE channel_id = ?1 AND seq > ?2 AND seq <= ?3
-          AND (?5 = 1 OR EXISTS (SELECT 1 FROM members m WHERE m.id = e.member_id AND m.status = 'active'))
+          AND (?5 IS NULL
+               OR EXISTS (SELECT 1 FROM members m WHERE m.id = e.member_id AND m.status = 'active'
+                            AND coalesce(m.confirmed_at, 0) <= ?5))
         ORDER BY seq LIMIT ?4`,
       row.channel_id,
       from,
       upTo,
       CHUNK,
-      everyone ? 1 : 0,
+      cursor.confirmed ?? null,
     );
     if (!events.length) {
       cursor.events = upTo;
       await save();
       break;
     }
-    const body = events
-      .map(
-        (e) =>
-          `${JSON.stringify({
-            seq: e.seq,
-            memberId: e.member_id,
-            type: e.type,
-            payload: JSON.parse(e.payload_json) as unknown,
-            createdAt: toIso(e.created_at),
-          })}\n`,
-      )
-      .join('');
-    await put(target, `${config.prefix}events/${pad(from, 12)}.jsonl`, body, deps.fetch);
+    await put(
+      target,
+      `${config.prefix}events/${pad(from, 12)}.jsonl`,
+      eventLines(events),
+      deps.fetch,
+    );
     // A page that isn't full has read everything there was.
     cursor.events = events.length < CHUNK ? upTo : (events.at(-1) as { seq: number }).seq;
     await save();

@@ -23,6 +23,7 @@ import { addField, addMember, jobsEnv, one, seedChannel, seedFeedAdmin } from '.
 
 const fieldKeys = parseKeyring(env.TEST_FIELD_KEYS);
 const HOUR = 3_600_000;
+const MINUTE = 60_000;
 
 interface Put {
   method: string;
@@ -297,6 +298,125 @@ describe('export destinations', () => {
     expect(await run(now + 1000)).toEqual([1]);
     expect(await run(now + HOUR)).toEqual([2, 3]);
     expect(await run(now + 2 * HOUR)).toEqual([]);
+  });
+
+  describe('people who confirm after their first events were passed', () => {
+    /** One publication and its destination; `run` answers with the events a run wrote. */
+    async function publication() {
+      const channel = await seedChannel();
+      const { id, path } = await seedDestination(channel);
+      const join = async (status: 'active' | 'pending', at: number) => {
+        const member = await addMember(channel.channelId, `j-${crypto.randomUUID()}@example.org`, {
+          status,
+        });
+        await recordMemberEvents(
+          env.DB,
+          [
+            { type: 'member_joined', memberId: member, payload: { source: 'form', status } },
+            { type: 'unengaged', memberId: member, payload: { days: 1 } },
+          ],
+          at,
+        );
+        return member;
+      };
+      const confirm = async (member: string, at: number, method: 'double_opt_in' | 'return') => {
+        await env.DB.prepare(
+          `UPDATE members SET status = 'active', confirmed_at = ?1, unsubscribed_at = NULL, updated_at = ?1
+            WHERE id = ?2`,
+        )
+          .bind(at, member)
+          .run();
+        await recordMemberEvent(
+          env.DB,
+          { type: 'confirmed', memberId: member, payload: { method } },
+          at,
+        );
+      };
+      const leave = (member: string, at: number) =>
+        env.DB.prepare(
+          "UPDATE members SET status = 'unsubscribed', unsubscribed_at = ?1, updated_at = ?1 WHERE id = ?2",
+        )
+          .bind(at, member)
+          .run();
+      const objects = async (at: number) => {
+        const s3 = fakeS3();
+        await runExportDestinations(jobsEnv().env, at, s3.fetch);
+        return s3.calls
+          .map((c) => ({ name: new URL(c.url).pathname, body: c.body }))
+          .filter((c) => c.name.startsWith(`${path}events/`));
+      };
+      const run = async (at: number) =>
+        (await objects(at))
+          .flatMap((c) => c.body.trim().split('\n'))
+          .map((line) => JSON.parse(line) as { memberId: string; type: string })
+          .map((e) => `${e.type} ${e.memberId}`)
+          .sort();
+      return { id, path, join, confirm, leave, objects, run };
+    }
+    const all = (member: string) => [
+      `confirmed ${member}`,
+      `member_joined ${member}`,
+      `unengaged ${member}`,
+    ];
+
+    it('regression: their earlier events follow with the confirmation, once', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const slow = await p.join('pending', now);
+      const never = await p.join('pending', now);
+      expect(await p.run(now + 10 * MINUTE)).toEqual([]);
+
+      await p.confirm(slow, now + 30 * MINUTE, 'double_opt_in');
+      // Confirmed moments before a run: not before the next one, and then once.
+      const quick = await p.join('pending', now + 40 * MINUTE);
+      await p.confirm(quick, now + 70 * MINUTE - 1000, 'double_opt_in');
+      expect(await p.run(now + 70 * MINUTE)).toEqual(all(slow));
+      const written = await p.objects(now + 130 * MINUTE);
+      expect(written.map((o) => o.name)).toEqual([
+        expect.stringMatching(/events\/\d{12}-confirmed-\d{13}\.jsonl$/),
+        expect.stringMatching(/events\/\d{12}\.jsonl$/),
+      ]);
+      // Named to sort where they belong, for a reader that lists what is new by name.
+      expect(written.map((o) => o.name)).toEqual(written.map((o) => o.name).sort());
+      const text = written.map((o) => o.body).join('');
+      expect(text.match(/"seq"/g)).toHaveLength(3);
+      expect(text).toContain(quick);
+      expect(text).not.toContain(never);
+      expect(await p.run(now + 190 * MINUTE)).toEqual([]);
+    });
+
+    it('someone who left and came back has nothing sent a second time', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const single = await p.join('active', now);
+      const double = await p.join('pending', now);
+      await p.confirm(double, now + MINUTE, 'double_opt_in');
+      expect(await p.run(now + 10 * MINUTE)).toEqual(
+        [...all(double), ...all(single).slice(1)].sort(),
+      );
+      for (const member of [single, double]) {
+        await p.leave(member, now + 20 * MINUTE);
+        await p.confirm(member, now + 30 * MINUTE, 'return');
+      }
+      expect(await p.run(now + 70 * MINUTE)).toEqual(
+        [`confirmed ${double}`, `confirmed ${single}`].sort(),
+      );
+    });
+
+    it('a destination from before this was kept goes by its last run', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const before = await p.join('active', now);
+      const member = await p.join('pending', now);
+      expect(await p.run(now + 10 * MINUTE)).toEqual(all(before).slice(1));
+      await env.DB.prepare(
+        "UPDATE export_destinations SET cursor_json = json_remove(cursor_json, '$.confirmed') WHERE id = ?1",
+      )
+        .bind(p.id)
+        .run();
+      await p.confirm(member, now + 30 * MINUTE, 'double_opt_in');
+      expect(await p.run(now + 70 * MINUTE)).toEqual(all(member));
+    });
   });
 
   it("doesn't read other publications' events again on every run of a quiet one", async () => {
