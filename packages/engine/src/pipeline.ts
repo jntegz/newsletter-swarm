@@ -882,7 +882,8 @@ async function sendTogether(mail: MailAdapter, items: Prepared[]): Promise<Outco
 /**
  * Records a round of emails the service answered for: their Deliveries, their recipients' status
  * and the send's counters, in one transaction. Running it again changes nothing: a recipient who
- * already has an outcome is not counted twice, and the first Delivery stays.
+ * already has an outcome is not counted twice, and the first Delivery stays, also when its Member
+ * was deleted in between.
  */
 async function recordOutcomes(
   db: D1Database,
@@ -897,17 +898,19 @@ async function recordOutcomes(
        WHERE broadcast_id = ?1 AND status NOT IN ('sent', 'failed')
          AND member_id IN (SELECT value FROM json_each(${list})))`;
   await db.batch([
-    // Someone deleted since the claim leaves their Delivery without a Member, as a later delete would.
+    // Someone deleted or erased since the claim leaves what a later erasure would (privacy.ts): a
+    // Delivery without a Member, an address, the service's id or an error that may quote the address.
     db
       .prepare(
         `INSERT INTO deliveries (id, broadcast_id, channel_id, member_id, email, provider_message_id, status, error, sent_at, tracked)
-         SELECT json_extract(o.value, '$.id'), ?1, ?2,
-                (SELECT m.id FROM members m WHERE m.id = json_extract(o.value, '$.member')),
-                json_extract(o.value, '$.email'), json_extract(o.value, '$.provider'),
-                json_extract(o.value, '$.status'), json_extract(o.value, '$.error'), ?3,
+         SELECT json_extract(o.value, '$.id'), ?1, ?2, m.id,
+                CASE WHEN m.id IS NULL THEN 'erased' ELSE json_extract(o.value, '$.email') END,
+                CASE WHEN m.id IS NOT NULL THEN json_extract(o.value, '$.provider') END,
+                json_extract(o.value, '$.status'),
+                CASE WHEN m.id IS NOT NULL THEN json_extract(o.value, '$.error') END, ?3,
                 json_extract(o.value, '$.tracked')
-           FROM json_each(?4) o
-          WHERE true ON CONFLICT (broadcast_id, member_id) DO NOTHING`,
+           FROM json_each(?4) o LEFT JOIN members m ON m.id = json_extract(o.value, '$.member')
+          WHERE true ON CONFLICT DO NOTHING`,
       )
       .bind(
         broadcast.id,
@@ -1224,6 +1227,12 @@ async function sendBatch(
     unrecorded.push(...answered.filter(isRecorded));
     if (unrecorded.length) recording = writeRound();
   };
+  /** Safe to run again after any failure, so a moment without the database doesn't lose the round. */
+  const recordRest = async () => {
+    await recording;
+    if (unrecorded.length)
+      await retryRead(() => recordOutcomes(db, broadcast, unrecorded, now), 4, 50);
+  };
   /** Sends these in rounds and returns those not tried because the service said stop. */
   const deliver = async (recipients: Claimed[], inOne: boolean): Promise<Claimed[]> => {
     const size = inOne ? together : concurrency;
@@ -1297,8 +1306,20 @@ async function sendBatch(
     const going = slice.slice(0, allowed);
     const started = Date.now();
     // Those left over were granted and counted, but not sent: given back below.
-    // The last round's write is waited for even when making the next email failed.
-    untried = await deliver(going, together > 1).finally(() => recording);
+    try {
+      untried = await deliver(going, together > 1);
+      await recording;
+    } catch (error) {
+      // Making an email failed, and the batch with it. The emails that went out are recorded all
+      // the same: unrecorded, they would go out again once their claims run out.
+      await recordRest().catch((failed: unknown) =>
+        ctx.log?.('could not record the emails sent before a failure', {
+          broadcastId,
+          error: (failed as Error).message,
+        }),
+      );
+      throw error;
+    }
     if (held || untried.length) break;
     // Keeps to the rate when the pacer isn't there to; throttling answers still come back here.
     if (!pacing && rate && i + step < claimed.length) {
@@ -1308,9 +1329,7 @@ async function sendBatch(
   }
   if (held && untried.length) held = { ...held, recipients: [...untried, ...held.recipients] };
 
-  // Safe to run again after any failure, so a moment without the database doesn't lose the round.
-  if (unrecorded.length)
-    await retryRead(() => recordOutcomes(db, broadcast, unrecorded, now), 4, 50);
+  await recordRest();
 
   const sent = outcomes.filter((o) => o.kind === 'sent').length;
   const retries = outcomes.filter((o) => o.kind === 'retry');

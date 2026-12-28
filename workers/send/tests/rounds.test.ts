@@ -43,6 +43,18 @@ const withStatus = (broadcastId: string, status: string) =>
     status,
   );
 
+/** The test database, with each `batch` going through `around`. */
+const withBatch = (around: (write: () => Promise<D1Result[]>) => Promise<D1Result[]>): D1Database =>
+  new Proxy(env.DB, {
+    get(target, key) {
+      if (key === 'batch') {
+        return (statements: D1PreparedStatement[]) => around(() => target.batch(statements));
+      }
+      const value = Reflect.get(target, key) as unknown;
+      return typeof value === 'function' ? (value.bind(target) as unknown) : value;
+    },
+  });
+
 /** A service with a request for many, which records each request's size. */
 class BatchMail extends CaptureMail {
   readonly maxBatch = 50;
@@ -178,6 +190,96 @@ describe('rounds', () => {
     expect(mail.sent).toHaveLength(20);
     expect(await recorded(run.broadcastId)).toBe(20);
     expect((await broadcastRow(run.broadcastId))?.status).toBe('sent');
+  });
+
+  it('regression: someone erased while their email goes out leaves no address behind', async () => {
+    const mail = new CaptureMail();
+    const run = await untilBatch(mail, 12);
+    const send = mail.send.bind(mail);
+    let erased = '';
+    mail.send = async (message) => {
+      if (!erased) {
+        erased = message.to;
+        await env.DB.prepare('DELETE FROM members WHERE email = ?1').bind(message.to).run();
+        // What the service says about it can quote the address too.
+        throw new MailProviderError(422, 'refused', `No mailbox ${message.to}`);
+      }
+      return send(message);
+    };
+    await drain(run.ctx, run.queue);
+    const { results } = await env.DB.prepare(
+      `SELECT email, provider_message_id, error, status FROM deliveries
+        WHERE broadcast_id = ?1 AND member_id IS NULL`,
+    )
+      .bind(run.broadcastId)
+      .all();
+    expect(results).toEqual([
+      { email: 'erased', provider_message_id: null, error: null, status: 'failed' },
+    ]);
+    const all = await env.DB.prepare('SELECT * FROM deliveries WHERE broadcast_id = ?1')
+      .bind(run.broadcastId)
+      .all();
+    expect(all.results).toHaveLength(12);
+    expect(JSON.stringify(all.results)).not.toContain(erased);
+  });
+
+  it('regression: a round written again after one of its Members was deleted loses nobody', async () => {
+    const mail = new CaptureMail();
+    const run = await untilBatch(mail, 20);
+    let lost = false;
+    const db = withBatch(async (write) => {
+      const result = await write();
+      if (mail.sent.length >= 10 && !lost) {
+        lost = true;
+        // The write went through but its answer was lost, and then someone is deleted.
+        await env.DB.prepare('DELETE FROM members WHERE email = ?1').bind(mail.sent[0]!.to).run();
+        throw new Error('D1_ERROR: Network connection lost.');
+      }
+      return result;
+    });
+    await handleSendMessage({ ...run.ctx, db }, run.queue.items.shift()!.body, { attempts: 1 });
+    expect(lost).toBe(true);
+    expect(await recorded(run.broadcastId)).toBe(20);
+    expect(await broadcastRow(run.broadcastId)).toMatchObject({ status: 'sent', sent_count: 20 });
+  });
+
+  it('regression: what went out is recorded when making a later email fails, so nobody gets two', async () => {
+    const mail = new CaptureMail();
+    const run = await untilBatch(mail, 20);
+    const batch = run.queue.items.shift()!.body;
+    // The first round goes out, writing it fails once, and the second round can't be made.
+    let failures = 0;
+    const db = withBatch((write) => {
+      if (mail.sent.length >= 10 && failures++ === 0) {
+        return Promise.reject(new Error('D1_ERROR: database is locked'));
+      }
+      return write();
+    });
+    const links = config.memberLinks!;
+    const memberLinks = Object.assign(Object.create(links) as typeof links, {
+      memberToken: (...args: Parameters<typeof links.memberToken>) =>
+        mail.sent.length >= 10
+          ? Promise.reject(new Error('could not sign'))
+          : links.memberToken(...args),
+    });
+    await expect(
+      handleSendMessage({ ...run.ctx, db, config: { ...config, memberLinks } }, batch, {
+        attempts: 1,
+      }),
+    ).rejects.toThrow('could not sign');
+    expect(failures).toBeGreaterThan(1);
+    expect(mail.sent).toHaveLength(10);
+    expect(await recorded(run.broadcastId)).toBe(10);
+    expect(await withStatus(run.broadcastId, 'sent')).toBe(10);
+
+    // Ten minutes on, the claims run out and only the others are mailed.
+    const again = new CaptureMail();
+    const later = Date.now() + 11 * 60_000;
+    await handleSendMessage({ ...run.ctx, mail: again, now: () => later }, batch, { attempts: 1 });
+    const first = new Set(mail.sent.map((m) => m.to));
+    expect(again.sent).toHaveLength(10);
+    expect(again.sent.filter((m) => first.has(m.to))).toEqual([]);
+    expect(await broadcastRow(run.broadcastId)).toMatchObject({ status: 'sent', sent_count: 20 });
   });
 });
 
