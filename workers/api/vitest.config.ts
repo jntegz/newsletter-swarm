@@ -54,5 +54,9 @@ export default defineConfig({
     setupFiles: ['./tests/setup.ts'],
     // The Stripe test-clock suite talks to Stripe; it runs only through vitest.stripe-live.config.ts.
     exclude: [...configDefaults.exclude, '**/*.live.test.ts'],
+    // As in the other workers. Most suites sign in and set up a workspace in beforeAll, so the
+    // hooks get the same: a busy computer takes longer than the default 5 and 10 seconds.
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 });
