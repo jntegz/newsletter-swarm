@@ -47,6 +47,11 @@ const HOUR_MS = 60 * 60 * 1000;
  * provider accepts stops there.
  */
 const RETRY_AFTER_MS = [0, HOUR_MS, 4 * HOUR_MS, 12 * HOUR_MS];
+/**
+ * How long a confirmation may go unanswered before its request is put back. A sign-up is mailed
+ * after its visitor got their answer, and Cloudflare may stop the worker 30 seconds after that.
+ */
+const UNANSWERED_MS = 15_000;
 /** New confirm requests per Member per day. */
 const MAX_REQUESTS_PER_DAY = 3;
 
@@ -377,14 +382,14 @@ export class ConfirmationMailError extends Error {
  * one address can get hold whatever the provider says.
  *
  * Only the try made at `now` is put back, so running this twice, or after someone else sent it,
- * changes nothing. That is why a lost connection can simply be tried again.
+ * changes nothing and returns null. That is why a lost connection can simply be tried again.
  */
 async function putBack(
   db: D1Database,
   requestId: string,
   now: number,
   what: 'confirmation' | 'reminder',
-): Promise<void> {
+): Promise<{ last_sent_at: number; sent_count: number } | null> {
   const waits = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i + 1} THEN ${ms}`).join(' ');
   const due = (tries: string) =>
     `?1 - ${REMINDER_AFTER_MS} + CASE ${tries} ${waits} ELSE ${RETRY_AFTER_MS.at(-1)} END`;
@@ -392,11 +397,54 @@ async function putBack(
     what === 'confirmation'
       ? `UPDATE confirm_requests
             SET last_sent_at = min(${due('sent_count')}, created_at - 1), reminded_at = NULL
-          WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`
+          WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3
+         RETURNING last_sent_at, sent_count`
       : `UPDATE confirm_requests
             SET last_sent_at = ${due('sent_count + 1')}, reminded_at = NULL, sent_count = sent_count + 1
-          WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`;
-  await retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).run());
+          WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3
+         RETURNING last_sent_at, sent_count`;
+  return retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).first());
+}
+
+/**
+ * Sends the confirmation claimed at `now`, and puts its request back when that fails. A slow mail
+ * service is waited for, but after UNANSWERED_MS the request is already put back: a worker that is
+ * stopped while it waits can't do that any more, and the visitor would hear nothing until the
+ * reminder. When the service takes it after all, it counts as sent, unless someone tried again in
+ * the meantime.
+ */
+async function sendOrPutBack(
+  deps: AudienceDeps,
+  requestId: string,
+  now: number,
+  compose: () => Promise<OutgoingMail>,
+): Promise<void> {
+  // Should this fail as well, the reminder still goes out REMINDER_AFTER_MS from now.
+  const back = () => putBack(deps.db, requestId, now, 'confirmation').catch(() => null);
+  const early: ReturnType<typeof back>[] = [];
+  const timer = setTimeout(() => early.push(back()), UNANSWERED_MS);
+  try {
+    await deps.mail.send(await compose());
+  } catch (error) {
+    await early[0];
+    await back();
+    throw new ConfirmationMailError(error);
+  } finally {
+    clearTimeout(timer);
+  }
+  const waited = await early[0];
+  if (!waited) return;
+  await retryRead(() =>
+    run(
+      deps.db,
+      `UPDATE confirm_requests SET last_sent_at = ?1
+        WHERE id = ?2 AND last_sent_at = ?3 AND sent_count = ?4 AND confirmed_at IS NULL`,
+      now,
+      requestId,
+      waited.last_sent_at,
+      waited.sent_count,
+    ),
+  ).catch(() => undefined);
 }
 
 /**
@@ -469,20 +517,9 @@ export async function sendConfirmation(
     await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
     throw error;
   }
-  try {
-    await deps.mail.send(
-      await confirmationMail(deps, row, {
-        requestId,
-        kind: input.kind,
-        reminder: false,
-        expiresAt,
-      }),
-    );
-  } catch (error) {
-    // Should this fail as well, the reminder still goes out REMINDER_AFTER_MS from now.
-    await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
-    throw new ConfirmationMailError(error);
-  }
+  await sendOrPutBack(deps, requestId, now, () =>
+    confirmationMail(deps, row, { requestId, kind: input.kind, reminder: false, expiresAt }),
+  );
   return 'sent';
 }
 

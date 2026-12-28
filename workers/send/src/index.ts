@@ -3,6 +3,7 @@
 // verification, dedicated IP provisioning and warm-up).
 import { cachedFlags } from '@swarm/flags';
 import {
+  CONSUMER_LIMIT_MS,
   linksFor,
   RetryLater,
   StartError,
@@ -75,7 +76,8 @@ const backoff = (attempts: number) => Math.min(600, 10 * 2 ** Math.max(0, attemp
 
 async function consume(batch: MessageBatch<SendMessage>, rawEnv: unknown): Promise<void> {
   const env = parseSendEnv(rawEnv);
-  const ctx = pipelineContext(env);
+  // The messages of a run share its time: what a slow mail service leaves none for goes back.
+  const ctx = { ...pipelineContext(env), runEndsAt: Date.now() + CONSUMER_LIMIT_MS };
   const touched = new Set<string>();
   for (const message of batch.messages) {
     touched.add(message.body.broadcastId);

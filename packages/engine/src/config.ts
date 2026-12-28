@@ -178,6 +178,14 @@ export const FANOUT_CHUNK = 500;
 export const BATCH_SIZE = 50;
 /** A claimed recipient with no result after this long is considered abandoned. */
 export const CLAIM_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * The longest a round of emails can take: Resend asked for a minute what became of a request, or a
+ * mail server that takes its 20 seconds for every answer. A batch starts no round it couldn't
+ * finish before its claim runs out, or another worker would mail the same people.
+ */
+export const ROUND_LIMIT_MS = 4 * 60 * 1000;
+/** How long a queue consumer goes on sending. Cloudflare stops it after 15 minutes. */
+export const CONSUMER_LIMIT_MS = 14 * 60 * 1000;
 /** A Broadcast with no progress for this long is resumed by the reaper. */
 export const STUCK_AFTER_MS = 10 * 60 * 1000;
 /** SES list price, in millionths of a dollar per message ($0.10 per 1,000). */

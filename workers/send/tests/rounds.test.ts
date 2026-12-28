@@ -2,9 +2,15 @@
 // comes back early (a bounce, a click) then finds its Delivery, and a worker that dies mid-batch
 // leaves nobody looking unsent who was mailed.
 import { env } from 'cloudflare:test';
-import { handleSendMessage, startBroadcast } from '@swarm/engine';
+import {
+  CLAIM_TIMEOUT_MS,
+  handleSendMessage,
+  startBroadcast,
+  type SendMessage,
+} from '@swarm/engine';
 import { MailProviderError, ResendError, type MailAdapter, type OutgoingMail } from '@swarm/mail';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker from '../src/index';
 import {
   broadcastRow,
   CaptureMail,
@@ -280,6 +286,119 @@ describe('rounds', () => {
     expect(again.sent).toHaveLength(10);
     expect(again.sent.filter((m) => first.has(m.to))).toEqual([]);
     expect(await broadcastRow(run.broadcastId)).toMatchObject({ status: 'sent', sent_count: 20 });
+  });
+});
+
+describe('a mail service that takes minutes to answer', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const MINUTE = 60_000;
+
+  /** Real time, plus the minutes a slow service takes to answer each round. */
+  function slowRounds(minutes: number, onAnswer: () => Promise<unknown> = async () => undefined) {
+    const real = Date.now.bind(Date);
+    let passed = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + passed);
+    const start = Date.now();
+    const rounds: number[] = [];
+    let round: Promise<unknown> | null = null;
+    return {
+      /** When each round started, and the time now, in minutes since the start. */
+      rounds,
+      elapsed: () => (Date.now() - start) / MINUTE,
+      /** Answers everyone in a round together. */
+      answer: () =>
+        (round ??= (async () => {
+          rounds.push((Date.now() - start) / MINUTE);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          passed += minutes * MINUTE;
+          round = null;
+          await onAnswer();
+        })()),
+    };
+  }
+
+  it('regression: a batch hands back whoever it has no time for, so nobody is mailed twice', async () => {
+    const mail = new CaptureMail();
+    const run = await untilBatch(mail, 50);
+    const batch = run.queue.items.shift()!.body;
+    // Another worker is given the same batch once its claim has run out.
+    let other = false;
+    const slow = slowRounds(3, async () => {
+      if (other || slow.elapsed() * MINUTE <= CLAIM_TIMEOUT_MS) return;
+      other = true;
+      await handleSendMessage({ ...run.ctx, mail: second }, batch, { attempts: 1 });
+    });
+    const second = new CaptureMail();
+    const send = mail.send.bind(mail);
+    mail.send = async (message) => {
+      await slow.answer();
+      return send(message);
+    };
+    await handleSendMessage(run.ctx, batch, { attempts: 1 });
+    expect(second.sent).toEqual([]);
+    expect(slow.elapsed()).toBeLessThan(10);
+    expect(mail.sent.length).toBeGreaterThanOrEqual(20);
+
+    // The others are pending again and on the queue, for right away.
+    const left = 50 - mail.sent.length;
+    expect(left).toBeGreaterThan(0);
+    expect(await withStatus(run.broadcastId, 'sent')).toBe(50 - left);
+    expect(await withStatus(run.broadcastId, 'pending')).toBe(left);
+    expect(run.queue.items).toMatchObject([{ body: { type: 'batch' }, delaySeconds: 1 }]);
+    await drain(run.ctx, run.queue);
+    expect(mail.sent).toHaveLength(50);
+    expect(new Set(mail.sent.map((m) => m.to)).size).toBe(50);
+    expect(await broadcastRow(run.broadcastId)).toMatchObject({ status: 'sent', sent_count: 50 });
+  });
+
+  it('regression: the messages of one consumer run share the time Cloudflare gives it', async () => {
+    const runs = [];
+    for (let i = 0; i < 3; i++) runs.push(await untilBatch(new CaptureMail(), 30));
+    const sent: string[] = [];
+    const slow = slowRounds(3);
+    const mailbox = {
+      put: async (_key: string, body: string) => {
+        await slow.answer();
+        sent.push((JSON.parse(body) as OutgoingMail).to);
+      },
+    };
+    const queued: SendMessage[] = [];
+    const acked: string[] = [];
+    const message = (body: SendMessage, id: string) => ({
+      id,
+      body,
+      attempts: 1,
+      timestamp: new Date(),
+      ack: () => acked.push(id),
+      retry: () => undefined,
+    });
+    await worker.queue(
+      {
+        queue: 'send',
+        messages: runs.map((run, i) => message(run.queue.items.shift()!.body, `${i}`)),
+      } as unknown as MessageBatch<SendMessage>,
+      {
+        ...env,
+        DEV_MAILBOX: mailbox,
+        SEND_QUEUE: { send: async (body: SendMessage) => void queued.push(body) },
+      },
+    );
+    // Cloudflare stops a consumer after 15 minutes; a round it started then would go unrecorded.
+    expect(slow.elapsed()).toBeLessThan(15);
+    expect(slow.rounds.length).toBeGreaterThanOrEqual(4);
+    expect(acked).toEqual(['0', '1', '2']);
+    expect(await recorded(runs[0]!.broadcastId)).toBeGreaterThan(0);
+    expect(queued).toHaveLength(3);
+
+    // Whoever is left gets theirs from the messages put back on the queue.
+    const rest = new CaptureMail();
+    for (const body of queued) {
+      await handleSendMessage({ ...runs[0]!.ctx, mail: rest }, body, { attempts: 1 });
+    }
+    const everyone = [...sent, ...rest.sent.map((m) => m.to)];
+    expect(everyone).toHaveLength(90);
+    expect(new Set(everyone).size).toBe(90);
   });
 });
 

@@ -14,7 +14,7 @@ import {
   type SubscribeInput,
 } from '@swarm/engine';
 import type { OutgoingMail } from '@swarm/mail';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audienceDeps } from '../src/context';
 import { parseCaptureEnv } from '../src/env';
 import worker from '../src/index';
@@ -274,6 +274,95 @@ describe('a sign-up whose database connection is lost', () => {
     expect((await member(channel.channelId, email))!.status).toBe('pending');
     expect(await daily(form.id)).toMatchObject({ submissions: 1 });
     expect(await mailTo(email)).toHaveLength(1);
+  });
+});
+
+describe('a confirmation the mail service takes long to answer for', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A sign-up whose confirmation waits for `answer`, with long waits cut to a moment. */
+  async function unanswered() {
+    const wait = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      work: () => void,
+      ms = 0,
+      ...rest: []
+    ) => wait(work, ms > 5000 && ms < 30_000 ? 20 : ms, ...rest)) as typeof setTimeout);
+    const channel = await seedChannel();
+    const form = await seedForm(channel);
+    const email = uniqueEmail();
+    const input: SubscribeInput = {
+      channelId: channel.channelId,
+      workspaceId: channel.workspaceId,
+      formId: form.id,
+      email,
+      memberId: newId('member'),
+      doubleOptIn: true,
+      consent: { source: 'form', formId: form.id },
+    };
+    const now = Date.now();
+    let answer: (error?: Error) => void = () => undefined;
+    const answered = new Promise<void>((resolve, reject) => {
+      answer = (error) => (error ? reject(error) : resolve());
+    });
+    const mail = {
+      send: async () => {
+        await answered;
+        return { messageId: 'late' };
+      },
+    };
+    const signUp = subscribe(deps({ mail, now: () => now }), input);
+    // Put back while the worker still waits: it may be stopped any moment now.
+    await vi.waitFor(
+      async () => {
+        const request = await requestFor(input.memberId!);
+        expect(request!.last_sent_at).toBeLessThan(request!.created_at);
+      },
+      { timeout: 5000 },
+    );
+    return { input, email, now, signUp, answer, memberId: input.memberId! };
+  }
+  const cron = async (at: number, email: string) => {
+    const box = mailbox();
+    await sendGentleReminders(deps({ mail: box.mail, now: () => at }));
+    return box.sent.filter((mail) => mail.to === email).map((mail) => mail.category);
+  };
+
+  it('regression: goes out with the next cron run when the worker is stopped while it waits', async () => {
+    const { email, now } = await unanswered();
+    // The answer never comes: Cloudflare stopped the worker. The visitor waits minutes, not days.
+    expect(await cron(now + 15 * 60_000, email)).toEqual(['confirm']);
+    expect(await cron(now + 30 * 60_000, email)).toEqual([]);
+  });
+
+  it('counts as sent when the service takes it after all', async () => {
+    const { email, now, signUp, answer, memberId } = await unanswered();
+    answer();
+    expect(await signUp).toMatchObject({ outcome: 'created_pending' });
+    expect(await requestFor(memberId)).toMatchObject({ sent_count: 1, last_sent_at: now });
+    expect(await cron(now + 15 * 60_000, email)).toEqual([]);
+    expect(await cron(now + REMINDER_AFTER_MS, email)).toEqual(['confirm_reminder']);
+  });
+
+  it('stays put back when the answer is no', async () => {
+    const { email, now, signUp, answer } = await unanswered();
+    answer(new Error('mail service unavailable'));
+    expect(await signUp).toMatchObject({ mailError: 'mail service unavailable' });
+    expect(await cron(now + 15 * 60_000, email)).toEqual(['confirm']);
+  });
+
+  it('is not counted as sent over a newer try of the visitor', async () => {
+    const { input, email, now, signUp, answer, memberId } = await unanswered();
+    const box = mailbox();
+    const again = await subscribe(deps({ mail: box.mail, now: () => now + 20_000 }), {
+      ...input,
+      memberId: newId('member'),
+    });
+    expect(again.outcome).toBe('resent');
+    answer();
+    await signUp;
+    expect(await requestFor(memberId)).toMatchObject({ sent_count: 2, last_sent_at: now + 20_000 });
+    expect(await cron(now + 15 * 60_000, email)).toEqual([]);
   });
 });
 

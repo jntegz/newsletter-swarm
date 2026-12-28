@@ -45,6 +45,7 @@ import {
   BATCH_SIZE,
   CLAIM_TIMEOUT_MS,
   FANOUT_CHUNK,
+  ROUND_LIMIT_MS,
   SNAPSHOT_CHUNK,
   STUCK_AFTER_MS,
   type EngineConfig,
@@ -101,6 +102,8 @@ export interface PipelineContext {
   /** The stored sending limits; read from the database (through a short cache) when absent. */
   limits?: SendingLimits;
   now?: () => number;
+  /** When this worker has to be done (a time of Date.now()); absent: no limit but the claim's. */
+  runEndsAt?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -191,6 +194,14 @@ const REQUEST_CHARS = 5_000_000;
  * up to ten messages and has a wall-clock limit, and waiting costs it duration.
  */
 const PACED_BATCH_BUDGET_MS = 60_000;
+/** The turn of a message that ran out of time: the rest go back on the queue, for right away. */
+const NEXT_MESSAGE: LimitTurn = {
+  granted: 0,
+  startInMs: 0,
+  retryAfterSeconds: 1,
+  limit: 'second',
+  resetsAt: null,
+};
 /**
  * Deliveries of one message the queue retries for throttling. After that, the recipients go back
  * on the queue as a new message with a growing delay, so waiting never reaches the dead-letter
@@ -956,6 +967,8 @@ async function sendBatch(
 ): Promise<void> {
   const { broadcastId, memberIds } = message;
   const { db, config } = ctx;
+  // Real time, from before the claim: how long this has been going on.
+  const startedAt = Date.now();
   const broadcast = await loadForStep(ctx, broadcastId);
   if (!broadcast) return;
   const now = clock(ctx);
@@ -1200,7 +1213,11 @@ async function sendBatch(
     : 1;
   const step = rate ? Math.max(concurrency, together) : claimed.length;
   const outcomes: Outcome[] = [];
-  const stopping = () => outcomes.some((o) => o.kind === 'halt' || o.kind === 'quota');
+  const lastRoundAt =
+    Math.min(startedAt + CLAIM_TIMEOUT_MS, ctx.runEndsAt ?? Infinity) - ROUND_LIMIT_MS;
+  /** No further round: the service said stop, or there isn't the time for one. */
+  const stopping = () =>
+    Date.now() > lastRoundAt || outcomes.some((o) => o.kind === 'halt' || o.kind === 'quota');
 
   // Every round is recorded as soon as it is answered, not at the end of the batch: a bounce or a
   // click can come back within seconds, and a worker that dies mid-batch must not leave emails
@@ -1233,50 +1250,39 @@ async function sendBatch(
     if (unrecorded.length)
       await retryRead(() => recordOutcomes(db, broadcast, unrecorded, now), 4, 50);
   };
-  /** Sends these in rounds and returns those not tried because the service said stop. */
-  const deliver = async (recipients: Claimed[], inOne: boolean): Promise<Claimed[]> => {
+  /** Sends these in rounds, until `stopping`. */
+  const deliver = async (recipients: Claimed[], inOne: boolean): Promise<void> => {
     const size = inOne ? together : concurrency;
-    for (let i = 0; i < recipients.length; i += size) {
-      if (stopping()) return recipients.slice(i);
+    for (let i = 0; i < recipients.length && !stopping(); i += size) {
       const round = recipients.slice(i, i + size);
       const prepared = await Promise.all(round.map(prepare));
       const answered = await (inOne
         ? sendTogether(ctx.mail, prepared)
         : Promise.all(prepared.map((item) => sendAlone(ctx.mail, item))));
       if (answered) await record(answered);
-      else {
-        // One message the service refuses can refuse the whole request, and then none of it went
-        // out. On their own, only that one fails.
-        const left = await deliver(round, false);
-        if (left.length) return [...left, ...recipients.slice(i + size)];
-      }
+      // One message the service refuses can refuse the whole request, and then none of it went
+      // out. On their own, only that one fails.
+      else await deliver(round, false);
     }
-    return [];
   };
-  // Recipients a turn didn't grant, and why: back to the queue or waiting. Nothing is wrong with them.
-  let held: { recipients: Claimed[]; turn: LimitTurn } | null = null;
-  // Recipients not tried because the provider stopped or ran out of quota earlier in the batch.
-  let untried: Claimed[] = [];
+  // The turn that didn't grant everyone, and why: the rest go back to the queue or wait. Nothing is
+  // wrong with them.
+  let held: LimitTurn | null = null;
   // The pacer, kept to give back what it counted and to tell it about a used-up quota even after
   // a later turn failed; `pacing` is whether this batch still takes turns from it.
   const pacer = ctx.limiter ?? null;
   let pacing = pacer !== null;
   // When the pacer counted each recipient's email, for those granted a turn.
   const countedAt = new Map<string, number>();
-  const batchStarted = Date.now();
-  for (let i = 0; i < claimed.length; i += step) {
+  for (let i = 0; i < claimed.length && !stopping(); i += step) {
     const slice = claimed.slice(i, i + step);
-    if (stopping()) {
-      untried = claimed.slice(i);
-      break;
-    }
     let allowed = slice.length;
     if (pacer && pacing) {
       try {
         const takenAt = Date.now();
         const turn: LimitTurn =
-          takenAt - batchStarted > PACED_BATCH_BUDGET_MS
-            ? { granted: 0, startInMs: 0, retryAfterSeconds: 1, limit: 'second', resetsAt: null }
+          takenAt - startedAt > PACED_BATCH_BUDGET_MS
+            ? NEXT_MESSAGE
             : await pacer.turn({
                 count: slice.length,
                 priority: 'bulk',
@@ -1290,9 +1296,7 @@ async function sendBatch(
           countedAt.set(recipient.member_id, takenAt);
         }
         allowed = turn.granted;
-        if (turn.granted < slice.length) {
-          held = { recipients: claimed.slice(i + turn.granted), turn };
-        }
+        if (turn.granted < slice.length) held = turn;
         if (turn.startInMs > 0) await sleep(turn.startInMs);
       } catch (error) {
         // Sending never stops for the pacer: this batch keeps to the rate on its own instead.
@@ -1305,9 +1309,8 @@ async function sendBatch(
     }
     const going = slice.slice(0, allowed);
     const started = Date.now();
-    // Those left over were granted and counted, but not sent: given back below.
     try {
-      untried = await deliver(going, together > 1);
+      await deliver(going, together > 1);
       await recording;
     } catch (error) {
       // Making an email failed, and the batch with it. The emails that went out are recorded all
@@ -1320,24 +1323,25 @@ async function sendBatch(
       );
       throw error;
     }
-    if (held || untried.length) break;
+    if (held) break;
     // Keeps to the rate when the pacer isn't there to; throttling answers still come back here.
     if (!pacing && rate && i + step < claimed.length) {
       const wait = (slice.length / rate) * 1000 - (Date.now() - started);
       if (wait > 0) await sleep(wait);
     }
   }
-  if (held && untried.length) held = { ...held, recipients: [...untried, ...held.recipients] };
 
   await recordRest();
 
   const sent = outcomes.filter((o) => o.kind === 'sent').length;
   const retries = outcomes.filter((o) => o.kind === 'retry');
+  const stops = outcomes.filter((o) => o.kind === 'quota' || o.kind === 'halt');
+  // Everyone no round got to: not granted a turn, or the rounds stopped before them.
+  const answered = new Set(outcomes.map((o) => o.recipient.member_id));
+  const left = claimed.filter((recipient) => !answered.has(recipient.member_id));
+  if (left.length && !stops.length) held ??= NEXT_MESSAGE;
   // The account, not the recipient, held these back: the claim is undone as if it never happened.
-  const notTried = [
-    ...outcomes.filter((o) => o.kind === 'quota' || o.kind === 'halt').map((o) => o.recipient),
-    ...(held?.recipients ?? untried),
-  ];
+  const notTried = [...stops.map((o) => o.recipient), ...left];
   const statements: D1PreparedStatement[] = [];
   if (retries.length || notTried.length) {
     // Back to pending, so the retried message (or the reaper) can claim them again.
@@ -1361,7 +1365,7 @@ async function sendBatch(
     );
   }
   // Its share came round again: no longer waiting for capacity.
-  if (sent > 0 && !held?.turn.share) {
+  if (sent > 0 && !held?.share) {
     statements.push(
       db
         .prepare(
@@ -1375,18 +1379,12 @@ async function sendBatch(
 
   // What the pacer counted for emails that didn't go out is given back: those it granted that the
   // provider didn't take, and those granted but never tried.
+  const waiting = [...retries.map((o) => o.recipient), ...notTried];
   if (pacer) {
-    const unsent = [
-      ...outcomes
-        .filter((o) => o.kind === 'retry' || o.kind === 'quota' || o.kind === 'halt')
-        .map((o) => o.recipient),
-      ...untried,
-    ];
-    const counted = unsent.flatMap((r) => countedAt.get(r.member_id) ?? []);
+    const counted = waiting.flatMap((r) => countedAt.get(r.member_id) ?? []);
     if (counted.length) await giveBackTurns(pacer, counted);
   }
 
-  const waiting = [...retries.map((o) => o.recipient), ...notTried];
   const halt = outcomes.find((o) => o.kind === 'halt');
   const quota = outcomes.find((o) => o.kind === 'quota');
 
@@ -1437,8 +1435,8 @@ async function sendBatch(
     await pacer.block(quota.quota, service!.until).catch(() => undefined);
   }
   const window =
-    held && held.turn.limit && held.turn.limit !== 'second' && held.turn.resetsAt
-      ? { reason: held.turn.limit, until: held.turn.resetsAt, detail: null }
+    held && held.limit && held.limit !== 'second' && held.resetsAt
+      ? { reason: held.limit, until: held.resetsAt, detail: null }
       : null;
   const longest = [service, window]
     .filter((w): w is NonNullable<typeof w> => w !== null)
@@ -1484,7 +1482,7 @@ async function sendBatch(
           RETRY_DELAY_SECONDS * 2 ** (throttled - QUEUE_RETRIES),
         ),
         Math.ceil(asked),
-        held?.turn.retryAfterSeconds ?? 0,
+        held?.retryAfterSeconds ?? 0,
       ),
     );
     await run(
@@ -1501,28 +1499,25 @@ async function sendBatch(
     return;
   }
   if (held) {
-    // Over the per-second limit: back to the queue on a new message, because a queue retry would
-    // count against max_retries and a long line would send people to the dead-letter queue. The
-    // reaper leaves the Broadcast alone until it's due.
-    const delaySeconds = Math.max(
-      1,
-      Math.min(MAX_QUEUE_DELAY_SECONDS, held.turn.retryAfterSeconds),
-    );
+    // Over the per-second limit, or out of time: back to the queue on a new message, because a
+    // queue retry would count against max_retries and a long line would send people to the
+    // dead-letter queue. The reaper leaves the Broadcast alone until it's due.
+    const delaySeconds = Math.max(1, Math.min(MAX_QUEUE_DELAY_SECONDS, held.retryAfterSeconds));
     // Held for its workspace's share of the install (others sending, or admitted in parts): the
     // send report says it is waiting for capacity, and when it asks again.
     await run(
       db,
-      held.turn.share
+      held.share
         ? `UPDATE broadcasts SET resume_at = max(ifnull(resume_at, 0), ?1),
                   share_wait_since = coalesce(share_wait_since, ?3), share_wait_until = ?1
             WHERE id = ?2`
         : 'UPDATE broadcasts SET resume_at = max(ifnull(resume_at, 0), ?1) WHERE id = ?2',
       now + delaySeconds * 1000,
       broadcastId,
-      ...(held.turn.share ? [now] : []),
+      ...(held.share ? [now] : []),
     );
     await ctx.queue.send(
-      { type: 'batch', broadcastId, memberIds: held.recipients.map((r) => r.member_id) },
+      { type: 'batch', broadcastId, memberIds: waiting.map((r) => r.member_id) },
       { delaySeconds },
     );
     return;
