@@ -19,7 +19,7 @@ import { retryRead } from '@swarm/db';
 import { canTransition, type MemberStatus } from '@swarm/domain';
 import { unsubscribeHeaders, type MailAdapter, type OutgoingMail } from '@swarm/mail';
 import { base64UrlEncode } from '@swarm/tokens';
-import type { EngineConfig } from './config';
+import { ROUND_LIMIT_MS, type EngineConfig } from './config';
 import { all, first, newIdFor, run } from './db';
 import { recordMemberEvent } from './events';
 import type { LinkKeys, LinkSigner, LinkVerifier, MemberLinkMinter } from './links';
@@ -382,47 +382,52 @@ export class ConfirmationMailError extends Error {
  * one address can get hold whatever the provider says.
  *
  * Only the try made at `now` is put back, so running this twice, or after someone else sent it,
- * changes nothing and returns null. That is why a lost connection can simply be tried again.
+ * changes nothing. That is why a lost connection can simply be tried again. With `atLeast` the send
+ * may still be going on, and the cron leaves it alone for that long. For a sign-up from days ago
+ * that comes before the mark, so it then goes out as a reminder; someone coming back gets none, so
+ * theirs keeps the mark and is due at once.
  */
 async function putBack(
   db: D1Database,
   requestId: string,
   now: number,
   what: 'confirmation' | 'reminder',
-): Promise<{ last_sent_at: number; sent_count: number } | null> {
+  atLeast = 0,
+): Promise<void> {
   const waits = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i + 1} THEN ${ms}`).join(' ');
   const due = (tries: string) =>
-    `?1 - ${REMINDER_AFTER_MS} + CASE ${tries} ${waits} ELSE ${RETRY_AFTER_MS.at(-1)} END`;
+    `?1 - ${REMINDER_AFTER_MS} + max(${atLeast}, CASE ${tries} ${waits} ELSE ${RETRY_AFTER_MS.at(-1)} END)`;
+  const unsent = `min(${due('sent_count')}, created_at - 1)`;
   const statement =
     what === 'confirmation'
       ? `UPDATE confirm_requests
-            SET last_sent_at = min(${due('sent_count')}, created_at - 1), reminded_at = NULL
-          WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3
-         RETURNING last_sent_at, sent_count`
+            SET last_sent_at = ${atLeast ? `CASE kind WHEN 'subscribe' THEN ${due('sent_count')} ELSE ${unsent} END` : unsent},
+                reminded_at = NULL
+          WHERE id = ?2 AND last_sent_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`
       : `UPDATE confirm_requests
             SET last_sent_at = ${due('sent_count + 1')}, reminded_at = NULL, sent_count = sent_count + 1
-          WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3
-         RETURNING last_sent_at, sent_count`;
-  return retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).first());
+          WHERE id = ?2 AND reminded_at = ?1 AND confirmed_at IS NULL AND sent_count < ?3`;
+  await retryRead(() => db.prepare(statement).bind(now, requestId, MAX_SENDS).run());
 }
 
 /**
  * Sends the confirmation claimed at `now`, and puts its request back when that fails. A slow mail
- * service is waited for, but after UNANSWERED_MS the request is already put back: a worker that is
- * stopped while it waits can't do that any more, and the visitor would hear nothing until the
- * reminder. When the service takes it after all, it counts as sent, unless someone tried again in
- * the meantime.
+ * service is waited for, but after UNANSWERED_MS the request is already put back, for when no answer
+ * can come any more: a worker that is stopped while it waits can't do that later, and the visitor
+ * would hear nothing until the reminder. When the service takes it after all, it counts as sent,
+ * unless someone tried again in the meantime.
  */
 async function sendOrPutBack(
   deps: AudienceDeps,
-  requestId: string,
+  request: { id: string; tries: number; remindedAt: number | null },
   now: number,
   compose: () => Promise<OutgoingMail>,
 ): Promise<void> {
   // Should this fail as well, the reminder still goes out REMINDER_AFTER_MS from now.
-  const back = () => putBack(deps.db, requestId, now, 'confirmation').catch(() => null);
-  const early: ReturnType<typeof back>[] = [];
-  const timer = setTimeout(() => early.push(back()), UNANSWERED_MS);
+  const back = (atLeast?: number) =>
+    putBack(deps.db, request.id, now, 'confirmation', atLeast).catch(() => undefined);
+  const early: Promise<void>[] = [];
+  const timer = setTimeout(() => early.push(back(ROUND_LIMIT_MS)), UNANSWERED_MS);
   try {
     await deps.mail.send(await compose());
   } catch (error) {
@@ -432,17 +437,18 @@ async function sendOrPutBack(
   } finally {
     clearTimeout(timer);
   }
-  const waited = await early[0];
-  if (!waited) return;
+  if (!early.length) return;
+  await early[0];
+  // Goes by the row, not by what putting it back answered: that answer can be lost.
   await retryRead(() =>
     run(
       deps.db,
-      `UPDATE confirm_requests SET last_sent_at = ?1
-        WHERE id = ?2 AND last_sent_at = ?3 AND sent_count = ?4 AND confirmed_at IS NULL`,
+      `UPDATE confirm_requests SET last_sent_at = ?1, reminded_at = ?4
+        WHERE id = ?2 AND last_sent_at < ?1 AND sent_count = ?3 AND confirmed_at IS NULL`,
       now,
-      requestId,
-      waited.last_sent_at,
-      waited.sent_count,
+      request.id,
+      request.tries,
+      request.remindedAt,
     ),
   ).catch(() => undefined);
 }
@@ -466,9 +472,14 @@ export async function sendConfirmation(
   if (await isSuppressedFor(db, row.workspace_id, row.channel_id, row.email)) return 'skipped';
 
   const expiresAt = now + confirmLifetimeSeconds(row.settings_json) * 1000;
-  const open = await first<{ id: string; sent_count: number; last_sent_at: number }>(
+  const open = await first<{
+    id: string;
+    sent_count: number;
+    last_sent_at: number;
+    reminded_at: number | null;
+  }>(
     db,
-    `SELECT id, sent_count, last_sent_at FROM confirm_requests
+    `SELECT id, sent_count, last_sent_at, reminded_at FROM confirm_requests
       WHERE member_id = ?1 AND kind = ?2 AND confirmed_at IS NULL AND expires_at > ?3
       ORDER BY created_at DESC LIMIT 1`,
     input.memberId,
@@ -517,7 +528,12 @@ export async function sendConfirmation(
     await putBack(db, requestId, now, 'confirmation').catch(() => undefined);
     throw error;
   }
-  await sendOrPutBack(deps, requestId, now, () =>
+  const claimed = {
+    id: requestId,
+    tries: (open?.sent_count ?? 0) + 1,
+    remindedAt: open?.reminded_at ?? null,
+  };
+  await sendOrPutBack(deps, claimed, now, () =>
     confirmationMail(deps, row, { requestId, kind: input.kind, reminder: false, expiresAt }),
   );
   return 'sent';

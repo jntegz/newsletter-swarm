@@ -33,6 +33,8 @@ import {
 } from './helpers';
 
 const HOUR = 60 * 60 * 1000;
+/** As in confirm.ts: a confirmation without an answer for this long is put back. */
+const UNANSWERED_MS = 15_000;
 const LOST = 'Network connection lost.';
 
 /**
@@ -280,14 +282,19 @@ describe('a sign-up whose database connection is lost', () => {
 describe('a confirmation the mail service takes long to answer for', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  /** A sign-up whose confirmation waits for `answer`, with long waits cut to a moment. */
-  async function unanswered() {
+  /**
+   * A sign-up whose confirmation waits for `answer`, put back after a moment. `through`
+   * is the database it is saved in. With `again` it is the visitor's second, three days after the
+   * first, whose confirmation and reminder they got.
+   */
+  async function unanswered({ through = () => env.DB, again = false, returning = false } = {}) {
+    vi.restoreAllMocks();
     const wait = globalThis.setTimeout;
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
       work: () => void,
       ms = 0,
       ...rest: []
-    ) => wait(work, ms > 5000 && ms < 30_000 ? 20 : ms, ...rest)) as typeof setTimeout);
+    ) => wait(work, ms === UNANSWERED_MS ? 20 : ms, ...rest)) as typeof setTimeout);
     const channel = await seedChannel();
     const form = await seedForm(channel);
     const email = uniqueEmail();
@@ -301,6 +308,26 @@ describe('a confirmation the mail service takes long to answer for', () => {
       consent: { source: 'form', formId: form.id },
     };
     const now = Date.now();
+    if (again) {
+      const first = now - 72 * HOUR;
+      await subscribe(deps({ mail: mailbox().mail, now: () => first }), input);
+      expect(await cron(first + REMINDER_AFTER_MS, email)).toEqual(['confirm_reminder']);
+    }
+    if (returning) {
+      // They left in between, and asked to come back three days ago.
+      const first = now - 72 * HOUR;
+      await subscribe(deps({ mail: mailbox().mail, now: () => first - HOUR }), {
+        ...input,
+        doubleOptIn: false,
+      });
+      await env.DB.prepare("UPDATE members SET status = 'unsubscribed' WHERE id = ?1")
+        .bind(input.memberId!)
+        .run();
+      await sendConfirmation(deps({ mail: mailbox().mail, now: () => first }), {
+        memberId: input.memberId!,
+        kind: 'return',
+      });
+    }
     let answer: (error?: Error) => void = () => undefined;
     const answered = new Promise<void>((resolve, reject) => {
       answer = (error) => (error ? reject(error) : resolve());
@@ -311,12 +338,16 @@ describe('a confirmation the mail service takes long to answer for', () => {
         return { messageId: 'late' };
       },
     };
-    const signUp = subscribe(deps({ mail, now: () => now }), input);
+    const signUp = subscribe(deps({ db: through(), mail, now: () => now }), {
+      ...input,
+      ...((again || returning) && { memberId: newId('member') }),
+    });
     // Put back while the worker still waits: it may be stopped any moment now.
     await vi.waitFor(
       async () => {
         const request = await requestFor(input.memberId!);
-        expect(request!.last_sent_at).toBeLessThan(request!.created_at);
+        expect(request!.sent_count).toBe(again || returning ? 2 : 1);
+        expect(request!.last_sent_at).toBeLessThan(now);
       },
       { timeout: 5000 },
     );
@@ -333,6 +364,81 @@ describe('a confirmation the mail service takes long to answer for', () => {
     // The answer never comes: Cloudflare stopped the worker. The visitor waits minutes, not days.
     expect(await cron(now + 15 * 60_000, email)).toEqual(['confirm']);
     expect(await cron(now + 30 * 60_000, email)).toEqual([]);
+  });
+
+  it('regression: is left alone by the cron for as long as an answer can still come', async () => {
+    const { email, now, signUp, answer, memberId } = await unanswered();
+    for (const seconds of [16, 60, 3 * 60]) {
+      expect(await cron(now + seconds * 1000, email)).toEqual([]);
+    }
+    answer();
+    await signUp;
+    expect(await requestFor(memberId)).toMatchObject({ sent_count: 1, last_sent_at: now });
+    expect(await cron(now + 15 * 60_000, email)).toEqual([]);
+  });
+
+  it('regression: also when the visitor first signed up days ago', async () => {
+    const { email, now, signUp, answer, memberId } = await unanswered({ again: true });
+    for (const seconds of [16, 60, 3 * 60]) {
+      expect(await cron(now + seconds * 1000, email)).toEqual([]);
+    }
+    answer();
+    await signUp;
+    expect(await requestFor(memberId)).toMatchObject({ sent_count: 2, last_sent_at: now });
+    // They had their one reminder.
+    expect(await cron(now + 15 * 60_000, email)).toEqual([]);
+    expect(await cron(now + REMINDER_AFTER_MS, email)).toEqual([]);
+
+    // The answer never comes for this one: an hour later, as after any second try that failed.
+    const stopped = await unanswered({ again: true });
+    expect(await cron(stopped.now + 45 * 60_000, stopped.email)).toEqual([]);
+    expect(await cron(stopped.now + HOUR, stopped.email)).toEqual(['confirm_reminder']);
+    expect(await cron(stopped.now + 2 * HOUR, stopped.email)).toEqual([]);
+    // Nor for someone who left and wants to come back: they get no reminders, only this.
+    const back = await unanswered({ returning: true });
+    expect(await cron(back.now + 15 * 60_000, back.email)).toEqual(['confirm']);
+    expect(await cron(back.now + 30 * 60_000, back.email)).toEqual([]);
+  });
+
+  it('regression: counts as sent also when the answer to putting it back was lost', async () => {
+    /** The connection is lost for good right after the request was put back. */
+    let lost = 0;
+    const wrap = (statement: D1PreparedStatement, putsBack: boolean): D1PreparedStatement => {
+      const step = async <T>(work: () => Promise<T>): Promise<T> => {
+        const result = await work();
+        if (!putsBack) return result;
+        lost++;
+        throw new Error(LOST);
+      };
+      const original = { bind: statement.bind.bind(statement) };
+      return Object.assign(statement, {
+        bind: (...values: unknown[]) => wrap(original.bind(...values), putsBack),
+        ...(putsBack && {
+          first: (
+            (get) =>
+            (...args: []) =>
+              step(() => get(...args))
+          )(statement.first.bind(statement)),
+          run: (
+            (write) => () =>
+              step(() => write())
+          )(statement.run.bind(statement)),
+        }),
+      });
+    };
+    const { email, now, signUp, answer, memberId } = await unanswered({
+      through: () =>
+        ({
+          prepare: (sql: string) => wrap(env.DB.prepare(sql), sql.includes('reminded_at = NULL')),
+          batch: (statements: D1PreparedStatement[]) => env.DB.batch(statements),
+        }) as unknown as D1Database,
+    });
+    answer();
+    expect(await signUp).toMatchObject({ outcome: 'created_pending' });
+    expect(lost).toBeGreaterThan(0);
+    expect(await requestFor(memberId)).toMatchObject({ sent_count: 1, last_sent_at: now });
+    expect(await cron(now + 15 * 60_000, email)).toEqual([]);
+    expect(await cron(now + REMINDER_AFTER_MS, email)).toEqual(['confirm_reminder']);
   });
 
   it('counts as sent when the service takes it after all', async () => {

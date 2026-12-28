@@ -179,8 +179,8 @@ export const BATCH_SIZE = 50;
 /** A claimed recipient with no result after this long is considered abandoned. */
 export const CLAIM_TIMEOUT_MS = 10 * 60 * 1000;
 /**
- * The longest a round of emails can take: Resend asked for a minute what became of a request, or a
- * mail server that takes its 20 seconds for every answer. A batch starts no round it couldn't
+ * The longest a send can take, or a round of them: Resend asked for a minute what became of a
+ * request, or a mail server that takes its 20 seconds for every answer. A batch starts no round it couldn't
  * finish before its claim runs out, or another worker would mail the same people.
  */
 export const ROUND_LIMIT_MS = 4 * 60 * 1000;
