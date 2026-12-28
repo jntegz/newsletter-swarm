@@ -35,9 +35,10 @@
  *   over. A page with nothing to send moves the cursor too, or a quiet Channel would read everyone
  *   else's events again on each run.
  *   With members 'active', that passes events of people who haven't confirmed yet. `confirmed`
- *   says who counts as subscribed: a confirmation after it doesn't yet. Each run first moves it,
- *   sending what those people did while they were pending, so every event is sent once. Of
- *   someone who left and came back, what happened while they were gone can be left out.
+ *   says who counts as subscribed: someone whose first confirmation came after it doesn't yet.
+ *   Each run first moves it, sending what those people did while they were pending, without what
+ *   went out for everybody (`everyone`) while the scope was 'all'. So every event is sent once.
+ *   Of someone who left and came back, what happened while they were gone can be left out.
  * - A failed run sets `failing` with the error and is retried on the next due run; a success sets
  *   `active` again. Paused destinations are skipped.
  */
@@ -92,10 +93,12 @@ export interface ExportCursor {
   /** member_events.seq of the last event written. */
   events?: number;
   /**
-   * confirmed_at (ms) up to which people who confirmed had their earlier events written. Absent
-   * with members 'all', where nobody is passed over, and before it existed.
+   * Time (ms) of first confirmations up to which people had their earlier events written. Absent
+   * while the scope has only been members 'all', where nobody is passed over, and before it existed.
    */
   confirmed?: number;
+  /** Events written for everybody, with members 'all': after seq [0], up to [1]. */
+  everyone?: [number, number][];
   /** platform_events.seq of the last member.deleted written. */
   deletions?: number;
 }
@@ -303,11 +306,10 @@ export interface DestinationRow {
   status: 'active' | 'paused' | 'failing';
   failure_count: number;
   scope_json: string;
-  last_run_at: number | null;
 }
 
 export const DESTINATION_COLUMNS =
-  'id, workspace_id, channel_id, config_json, credentials_enc, schedule, cursor_json, status, failure_count, scope_json, last_run_at';
+  'id, workspace_id, channel_id, config_json, credentials_enc, schedule, cursor_json, status, failure_count, scope_json';
 
 /**
  * The jobs worker's vault, for a destination's runs: its encrypted fields and its signed
@@ -394,48 +396,78 @@ async function settledSeq(
 }
 
 /**
- * One page of people who confirmed after `after`, at most until `settled`: how far the page goes,
- * and what they did up to event `passed` while they were pending. Only a first confirmation: before
- * any other, a person was subscribed for a time and those events have been sent.
+ * When the Member `m` first confirmed, or null for someone who joined without having to. Unlike
+ * confirmed_at it doesn't move when they leave and come back.
+ */
+const FIRST_CONFIRMED_SQL = `CASE
+    WHEN EXISTS (SELECT 1 FROM member_events j
+                  WHERE j.member_id = m.id AND j.type = 'member_joined'
+                    AND json_extract(j.payload_json, '$.status') = 'pending')
+    THEN coalesce((SELECT min(c.created_at) FROM member_events c
+                    WHERE c.member_id = m.id AND c.type = 'confirmed'), m.confirmed_at) END`;
+
+/**
+ * One page of people who first confirmed after `cursor.confirmed`, at most until `settled`: how far
+ * the page goes, and what they did up to the cursor's event that hasn't been sent.
  */
 async function confirmedSince(
   db: D1Database,
   channelId: string,
-  after: number,
+  cursor: ExportCursor,
   settled: number,
-  passed: number,
 ): Promise<{ upTo: number; events: EventLine[] }> {
-  // updated_at is never before confirmed_at, and is what the index is on (+status keeps it to that).
-  const confirmed = `m.channel_id = ?1 AND +m.status = 'active' AND m.updated_at > ?2
-                     AND m.confirmed_at > ?2 AND m.confirmed_at <= ?3`;
-  const last = await first<{ confirmed_at: number }>(
+  const after = cursor.confirmed ?? settled;
+  // A first confirmation is never after confirmed_at, nor that after updated_at, which is what the
+  // index is on (+status keeps it to that).
+  const people = `(SELECT m.id, ${FIRST_CONFIRMED_SQL} AS at FROM members m
+                   WHERE m.channel_id = ?1 AND +m.status = 'active'
+                     AND m.updated_at > ?2 AND m.confirmed_at > ?2) p`;
+  const last = await first<{ at: number }>(
     db,
-    `SELECT m.confirmed_at FROM members m WHERE ${confirmed}
-      ORDER BY m.confirmed_at LIMIT 1 OFFSET ?4`,
+    `SELECT p.at FROM ${people} WHERE p.at > ?2 AND p.at <= ?3 ORDER BY p.at LIMIT 1 OFFSET ?4`,
     channelId,
     after,
     settled,
     CHUNK - 1,
   );
-  const upTo = last?.confirmed_at ?? settled;
+  const upTo = last?.at ?? settled;
   const events = await all<EventLine>(
     db,
     `SELECT e.seq, e.member_id, e.type, e.payload_json, e.created_at
-       FROM members m CROSS JOIN member_events e ON e.member_id = m.id
-      WHERE ${confirmed} AND +e.seq <= ?4
-        AND EXISTS (SELECT 1 FROM member_events j
-                     WHERE j.member_id = m.id AND j.type = 'member_joined'
-                       AND json_extract(j.payload_json, '$.status') = 'pending')
-        AND NOT EXISTS (SELECT 1 FROM member_events c
-                         WHERE c.member_id = m.id AND c.type = 'confirmed'
-                           AND c.created_at < m.confirmed_at)
+       FROM ${people} CROSS JOIN member_events e ON e.member_id = p.id
+      WHERE p.at > ?2 AND p.at <= ?3 AND +e.seq <= ?4
+        AND NOT EXISTS (SELECT 1 FROM json_each(?5) sent
+                         WHERE e.seq > json_extract(sent.value, '$[0]')
+                           AND e.seq <= json_extract(sent.value, '$[1]'))
       ORDER BY e.seq`,
     channelId,
     after,
     upTo,
-    passed,
+    cursor.events ?? 0,
+    JSON.stringify(cursor.everyone ?? []),
   );
   return { upTo, events };
+}
+
+/**
+ * Where `confirmed` starts for a destination without it. Nobody has been passed over by one that
+ * is new, or that wrote everybody's events so far. One from before `confirmed` existed passed
+ * whoever wasn't subscribed when it wrote its last event, so it goes by the time of that one,
+ * which a failed run or a pause doesn't change. Someone who confirmed moments before that run can
+ * get their events twice, once.
+ */
+async function firstConfirmedCursor(
+  db: D1Database,
+  cursor: ExportCursor,
+  settled: number,
+): Promise<number> {
+  if (!cursor.events || cursor.everyone) return settled;
+  const event = await first<{ created_at: number }>(
+    db,
+    'SELECT created_at FROM member_events WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1',
+    cursor.events,
+  );
+  return event?.created_at ?? settled;
 }
 
 /** Writes what changed since the cursor. Returns the number of objects written. */
@@ -540,28 +572,34 @@ export async function runExportDestination(
     written++;
   }
 
-  if (everyone) delete cursor.confirmed;
-  else {
-    const passed = cursor.events ?? 0;
-    // Nothing was passed yet on a first run. Before `confirmed` existed, the last run decided who
-    // was subscribed.
-    cursor.confirmed ??= (passed ? row.last_run_at : null) ?? settled;
-    for (let n = 0; n < MAX_OBJECTS_PER_STREAM && cursor.confirmed < settled; n++) {
-      const page = await confirmedSince(deps.db, row.channel_id, cursor.confirmed, settled, passed);
-      if (page.events.length) {
-        await put(
-          target,
-          `${config.prefix}events/${pad(passed, 12)}-confirmed-${pad(cursor.confirmed, 13)}.jsonl`,
-          eventLines(page.events),
-          deps.fetch,
-        );
-        written++;
-      }
-      cursor.confirmed = page.upTo;
-      // Otherwise saved with the next object: looking again finds nobody new.
-      if (page.events.length) await save();
+  const passed = cursor.events ?? 0;
+  if (!everyone) cursor.confirmed ??= await firstConfirmedCursor(deps.db, cursor, settled);
+  // Also with 'all' after 'active': people passed over then may only confirm now.
+  for (let n = 0; n < MAX_OBJECTS_PER_STREAM && (cursor.confirmed ?? settled) < settled; n++) {
+    const page = await confirmedSince(deps.db, row.channel_id, cursor, settled);
+    if (page.events.length) {
+      await put(
+        target,
+        `${config.prefix}events/${pad(passed, 12)}-confirmed-${pad(cursor.confirmed!, 13)}.jsonl`,
+        eventLines(page.events),
+        deps.fetch,
+      );
+      written++;
     }
+    cursor.confirmed = page.upTo;
+    // Otherwise saved with the next object: looking again finds nobody new.
+    if (page.events.length) await save();
   }
+  if (everyone) {
+    // Before this was kept, a destination that never passed anybody over wrote all it passed.
+    cursor.everyone ??= cursor.confirmed === undefined ? [[0, passed]] : [];
+    if (cursor.everyone.at(-1)?.[1] !== passed) cursor.everyone.push([passed, passed]);
+  }
+  const passTo = (seq: number) => {
+    cursor.events = seq;
+    if (everyone) cursor.everyone!.at(-1)![1] = seq;
+    return save();
+  };
 
   const upTo = await settledSeq(deps.db, row.channel_id, cursor.events ?? 0, settled);
   for (let n = 0; n < MAX_OBJECTS_PER_STREAM; n++) {
@@ -573,17 +611,17 @@ export async function runExportDestination(
         WHERE channel_id = ?1 AND seq > ?2 AND seq <= ?3
           AND (?5 IS NULL
                OR EXISTS (SELECT 1 FROM members m WHERE m.id = e.member_id AND m.status = 'active'
-                            AND coalesce(m.confirmed_at, 0) <= ?5))
+                            AND (coalesce(m.confirmed_at, 0) <= ?5
+                                 OR coalesce(${FIRST_CONFIRMED_SQL}, 0) <= ?5)))
         ORDER BY seq LIMIT ?4`,
       row.channel_id,
       from,
       upTo,
       CHUNK,
-      cursor.confirmed ?? null,
+      everyone ? null : cursor.confirmed!,
     );
     if (!events.length) {
-      cursor.events = upTo;
-      await save();
+      await passTo(upTo);
       break;
     }
     await put(
@@ -593,8 +631,7 @@ export async function runExportDestination(
       deps.fetch,
     );
     // A page that isn't full has read everything there was.
-    cursor.events = events.length < CHUNK ? upTo : (events.at(-1) as { seq: number }).seq;
-    await save();
+    await passTo(events.length < CHUNK ? upTo : (events.at(-1) as { seq: number }).seq);
     written++;
   }
 

@@ -15,7 +15,7 @@ import {
   type DestinationRow,
 } from '@swarm/engine';
 import { parseKeyring } from '@swarm/tokens';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { encrypt } from '@swarm/vault/testing';
 import { costOf } from '../../../scripts/lib/d1-meter';
 import { runExportDestinations, runPrivacy } from '../src/handlers/privacy';
@@ -24,6 +24,9 @@ import { addField, addMember, jobsEnv, one, seedChannel, seedFeedAdmin } from '.
 const fieldKeys = parseKeyring(env.TEST_FIELD_KEYS);
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
+
+// A run takes ten destinations at most: those of finished tests stay out of the way.
+afterEach(() => env.DB.prepare("UPDATE export_destinations SET status = 'paused'").run());
 
 interface Put {
   method: string;
@@ -302,9 +305,9 @@ describe('export destinations', () => {
 
   describe('people who confirm after their first events were passed', () => {
     /** One publication and its destination; `run` answers with the events a run wrote. */
-    async function publication() {
+    async function publication(members: 'active' | 'all' = 'active') {
       const channel = await seedChannel();
-      const { id, path } = await seedDestination(channel);
+      const { id, path } = await seedDestination(channel, { scope: { members, fields: [] } });
       const join = async (status: 'active' | 'pending', at: number) => {
         const member = await addMember(channel.channelId, `j-${crypto.randomUUID()}@example.org`, {
           status,
@@ -338,8 +341,21 @@ describe('export destinations', () => {
         )
           .bind(at, member)
           .run();
-      const objects = async (at: number) => {
-        const s3 = fakeS3();
+      /** Something they did, that is easy to tell apart: `type` as stored. */
+      const act = (member: string, type: string, at: number) =>
+        env.DB.prepare(
+          'INSERT INTO member_events (channel_id, member_id, type, created_at) VALUES (?1, ?2, ?3, ?4)',
+        )
+          .bind(channel.channelId, member, type, at)
+          .run();
+      const change = (set: string) =>
+        env.DB.prepare(`UPDATE export_destinations SET ${set} WHERE id = ?1`).bind(id).run();
+      const sendTo = (who: 'active' | 'all') =>
+        change(`scope_json = '{"members":"${who}","fields":[]}'`);
+      /** As stored before the time of confirmations was kept. */
+      const forget = () => change("cursor_json = json_remove(cursor_json, '$.confirmed')");
+      const objects = async (at: number, fail: number | null = null) => {
+        const s3 = fakeS3(fail);
         await runExportDestinations(jobsEnv().env, at, s3.fetch);
         return s3.calls
           .map((c) => ({ name: new URL(c.url).pathname, body: c.body }))
@@ -351,7 +367,7 @@ describe('export destinations', () => {
           .map((line) => JSON.parse(line) as { memberId: string; type: string })
           .map((e) => `${e.type} ${e.memberId}`)
           .sort();
-      return { id, path, join, confirm, leave, objects, run };
+      return { id, path, join, confirm, leave, act, change, sendTo, forget, objects, run };
     }
     const all = (member: string) => [
       `confirmed ${member}`,
@@ -403,19 +419,102 @@ describe('export destinations', () => {
       );
     });
 
-    it('a destination from before this was kept goes by its last run', async () => {
+    it('regression: someone who left and came back just before a run has nothing skipped', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const single = await p.join('active', now);
+      const double = await p.join('pending', now);
+      await p.confirm(double, now + MINUTE, 'double_opt_in');
+      await p.run(now + 10 * MINUTE);
+      for (const member of [single, double]) await p.act(member, 'read', now + 20 * MINUTE);
+      for (const member of [single, double]) {
+        await p.leave(member, now + 70 * MINUTE - 20_000);
+        await p.confirm(member, now + 70 * MINUTE - 10_000, 'return');
+      }
+      expect(await p.run(now + 70 * MINUTE)).toEqual([`read ${double}`, `read ${single}`].sort());
+      expect(await p.run(now + 130 * MINUTE)).toEqual(
+        [`confirmed ${double}`, `confirmed ${single}`].sort(),
+      );
+    });
+
+    it('regression: someone who came back before their first confirmation was caught up on', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const member = await p.join('pending', now);
+      expect(await p.run(now + 10 * MINUTE)).toEqual([]);
+      await p.confirm(member, now + 20 * MINUTE, 'double_opt_in');
+      await p.leave(member, now + 70 * MINUTE - 20_000);
+      await p.confirm(member, now + 70 * MINUTE - 10_000, 'return');
+      expect(await p.run(now + 70 * MINUTE)).toEqual(all(member));
+      expect(await p.run(now + 130 * MINUTE)).toEqual([`confirmed ${member}`]);
+    });
+
+    it('a destination from before this was kept goes by the last event it passed', async () => {
       const p = await publication();
       const now = Date.now();
       const before = await p.join('active', now);
       const member = await p.join('pending', now);
       expect(await p.run(now + 10 * MINUTE)).toEqual(all(before).slice(1));
-      await env.DB.prepare(
-        "UPDATE export_destinations SET cursor_json = json_remove(cursor_json, '$.confirmed') WHERE id = ?1",
-      )
-        .bind(p.id)
-        .run();
+      await p.forget();
       await p.confirm(member, now + 30 * MINUTE, 'double_opt_in');
       expect(await p.run(now + 70 * MINUTE)).toEqual(all(member));
+    });
+
+    it('regression: also when its first run after that fails, or it was paused', async () => {
+      const now = Date.now();
+      const waiting = async () => {
+        const p = await publication();
+        const before = await p.join('active', now);
+        const member = await p.join('pending', now);
+        expect(await p.run(now + 10 * MINUTE)).toEqual(all(before).slice(1));
+        await p.forget();
+        await p.confirm(member, now + 30 * MINUTE, 'double_opt_in');
+        return { ...p, member };
+      };
+      const failed = await waiting();
+      const paused = await waiting();
+      await paused.change("status = 'paused'");
+      await failed.objects(now + 70 * MINUTE, 403);
+      expect(await one('SELECT status FROM export_destinations WHERE id = ?1', failed.id)).toEqual({
+        status: 'failing',
+      });
+      expect(await failed.run(now + 130 * MINUTE)).toEqual(all(failed.member));
+      // Resumed as the api does it: due at once.
+      await paused.change("status = 'active', last_run_at = NULL");
+      expect(await paused.run(now + 140 * MINUTE)).toEqual(all(paused.member));
+      expect(await paused.run(now + 200 * MINUTE)).toEqual([]);
+    });
+
+    it('regression: what went out while it sent everyone is not sent again', async () => {
+      const p = await publication('all');
+      const now = Date.now();
+      const member = await p.join('pending', now);
+      expect(await p.run(now + 10 * MINUTE)).toEqual(all(member).slice(1));
+      await p.sendTo('active');
+      await p.act(member, 'narrow', now + 20 * MINUTE);
+      expect(await p.run(now + 70 * MINUTE)).toEqual([]);
+      await p.confirm(member, now + 80 * MINUTE, 'double_opt_in');
+      expect(await p.run(now + 130 * MINUTE)).toEqual([`confirmed ${member}`, `narrow ${member}`]);
+      expect(await p.run(now + 190 * MINUTE)).toEqual([]);
+    });
+
+    it('regression: and what it passed over before and after that follows, once', async () => {
+      const p = await publication();
+      const now = Date.now();
+      const early = await p.join('pending', now);
+      const late = await p.join('pending', now);
+      expect(await p.run(now + 10 * MINUTE)).toEqual([]);
+      await p.sendTo('all');
+      for (const member of [early, late]) await p.act(member, 'wide', now + 20 * MINUTE);
+      expect(await p.run(now + 70 * MINUTE)).toEqual([`wide ${early}`, `wide ${late}`].sort());
+      await p.confirm(early, now + 80 * MINUTE, 'double_opt_in');
+      expect(await p.run(now + 130 * MINUTE)).toEqual(all(early));
+      await p.sendTo('active');
+      await p.act(late, 'narrow', now + 140 * MINUTE);
+      expect(await p.run(now + 190 * MINUTE)).toEqual([]);
+      await p.confirm(late, now + 200 * MINUTE, 'double_opt_in');
+      expect(await p.run(now + 250 * MINUTE)).toEqual([...all(late), `narrow ${late}`].sort());
+      expect(await p.run(now + 310 * MINUTE)).toEqual([]);
     });
   });
 
