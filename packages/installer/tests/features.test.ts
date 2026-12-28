@@ -154,7 +154,7 @@ describe('the features a new install starts with', () => {
 
   it("docs/deployment.md's SQL for a manual deploy does what the installer does", async () => {
     const doc = await readFile(DEPLOYMENT_DOC, 'utf8');
-    const sql = /```sql\n(INSERT OR IGNORE INTO feature_flags[\s\S]*?)```/.exec(doc)?.[1];
+    const sql = /```sql\r?\n(INSERT OR IGNORE INTO feature_flags[\s\S]*?)```/.exec(doc)?.[1];
     expect(sql, 'the block in "Features" in docs/deployment.md').toBeTruthy();
 
     sqlite.exec(sql as string);
