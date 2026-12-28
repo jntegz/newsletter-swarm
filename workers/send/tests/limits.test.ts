@@ -448,6 +448,47 @@ describe('an email service that stops accepting mail', () => {
     expect(status?.status).toBe('sent');
   });
 
+  it('regression: a try put back on the queue still tries the service', async () => {
+    const { channelId, workspaceId } = await seedChannel({ members: 5 });
+    await completeRamp(channelId);
+    await seedOwner(workspaceId);
+    const mail = new CaptureMail();
+    let suspended = true;
+    mail.fail = (sent) =>
+      suspended && sent.category === 'broadcast'
+        ? new SesError(400, 'AccountSuspendedException', 'Your account is suspended.')
+        : null;
+    const run = context(mail);
+    let now = Date.now();
+    run.ctx.now = () => now;
+    const { broadcastId } = await start(channelId, run);
+    await drain(run.ctx, run.queue);
+    now += 5 * MIN;
+    await reap(run.ctx);
+    const next = () => {
+      const mine = run.queue.items.splice(0).filter((i) => i.body.broadcastId === broadcastId);
+      expect(mine).toHaveLength(1);
+      expect(mine[0]!.body).toMatchObject({ type: 'batch', probe: true });
+      return mine[0]!.body;
+    };
+
+    // The worker's time is up before the try's turn comes.
+    await handleSendMessage({ ...run.ctx, runEndsAt: Date.now() + MIN }, next(), { attempts: 1 });
+    // Then the day's emails are used up, until an hour from now.
+    const { limiter } = windowLimiter('day', 0, now + 60 * MIN);
+    await handleSendMessage({ ...run.ctx, limiter }, next(), { attempts: 1 });
+    const retry = next();
+    expect(await waitRow(broadcastId)).toMatchObject({ waiting_for: 'service_stopped' });
+    expect(await pending(broadcastId)).toBe(5);
+
+    now += 60 * MIN;
+    suspended = false;
+    await handleSendMessage(run.ctx, retry, { attempts: 1 });
+    await drain(run.ctx, run.queue);
+    await expectEveryoneOnce(mail, broadcastId, 5);
+    expect(await waitRow(broadcastId)).toMatchObject({ status: 'sent', waiting_for: null });
+  });
+
   it('tries the service again by itself, less often each time, and goes on when it takes mail', async () => {
     const { channelId, workspaceId } = await seedChannel({ members: 5 });
     await completeRamp(channelId);

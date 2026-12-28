@@ -1385,6 +1385,14 @@ async function sendBatch(
     if (counted.length) await giveBackTurns(pacer, counted);
   }
 
+  // What goes back on the queue. A try of a stopped service stays one until it gets an answer: as
+  // any other batch it would find the send paused and do nothing.
+  const rest: Extract<SendMessage, { type: 'batch' }> = {
+    type: 'batch',
+    broadcastId,
+    memberIds: waiting.map((r) => r.member_id),
+    ...(probing && !outcomes.length ? { probe: true } : {}),
+  };
   const halt = outcomes.find((o) => o.kind === 'halt');
   const quota = outcomes.find((o) => o.kind === 'quota');
 
@@ -1453,10 +1461,7 @@ async function sendBatch(
     }
     await startWait(db, broadcastId, longest, now);
     if (waiting.length) {
-      await ctx.queue.send(
-        { type: 'batch', broadcastId, memberIds: waiting.map((r) => r.member_id) },
-        { delaySeconds: waitDelaySeconds(longest.until, now) },
-      );
+      await ctx.queue.send(rest, { delaySeconds: waitDelaySeconds(longest.until, now) });
     }
     return;
   }
@@ -1491,10 +1496,7 @@ async function sendBatch(
       now + delaySeconds * 1000,
       broadcastId,
     );
-    await ctx.queue.send(
-      { type: 'batch', broadcastId, memberIds: waiting.map((r) => r.member_id), throttled },
-      { delaySeconds },
-    );
+    await ctx.queue.send({ ...rest, throttled }, { delaySeconds });
     ctx.log?.('throttled batch back on the queue', { broadcastId, throttled, delaySeconds });
     return;
   }
@@ -1516,10 +1518,7 @@ async function sendBatch(
       broadcastId,
       ...(held.share ? [now] : []),
     );
-    await ctx.queue.send(
-      { type: 'batch', broadcastId, memberIds: waiting.map((r) => r.member_id) },
-      { delaySeconds },
-    );
+    await ctx.queue.send(rest, { delaySeconds });
     return;
   }
   await maybeComplete(ctx, broadcastId);
