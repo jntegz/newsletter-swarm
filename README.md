@@ -1,7 +1,7 @@
 # Swarm
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Version 0.0.1, pre-release](https://img.shields.io/badge/version-0.0.1%20pre--release-orange.svg)](CHANGELOG.md)
+[![Version 0.0.5, pre-release](https://img.shields.io/badge/version-0.0.5%20pre--release-orange.svg)](CHANGELOG.md)
 [![Runs on Cloudflare Workers](https://img.shields.io/badge/runs%20on-Cloudflare%20Workers-f38020.svg)](https://workers.cloudflare.com/)
 [![Node 22+](https://img.shields.io/badge/node-%E2%89%A522-brightgreen.svg)](package.json)
 
@@ -12,13 +12,23 @@ Write a post, send it to your list, publish it on your own domain and let reader
 [**Install it**](#install) · [**Try it on your computer first**](#try-it-on-your-computer) · [Learn more at swarm.jantegze.com](https://swarm.jantegze.com/)
 
 > [!WARNING]
-> **Pre-release, version 0.0.1.** Swarm is published so people can try it, not yet for a newsletter you depend on. I'm testing it on real accounts and fixing bugs as I find them, so expect rough edges and changes between versions.
+> **Pre-release, version 0.0.5.** Swarm is published so people can try it, not yet for a newsletter you depend on. I'm testing it on real accounts and fixing bugs as I find them, so expect rough edges and changes between versions.
 >
 > **Testers and ideas are welcome.** If you install it, [send an install report](https://github.com/jntegz/newsletter-swarm/issues/new?template=install_report.yml), [report a bug](https://github.com/jntegz/newsletter-swarm/issues/new?template=bug_report.yml) or [suggest a feature](https://github.com/jntegz/newsletter-swarm/issues/new?template=feature_request.yml). Pull requests with fixes are welcome too; see [Contributing](#contributing).
 
 ![The Swarm dashboard home for a publication called Field Notes: what needs attention, the posts up next, and the last send with 12,617 of 12,731 emails delivered and delivery rates by mailbox provider](docs/images/home.webp)
 
-[Why Swarm](#why-swarm) · [Screenshots](#screenshots) · [Features](#what-you-get) · [Install](#install) · [Costs](#what-it-costs) · [Documentation](#documentation) · [What is tested](#what-is-tested-and-what-is-not) · [Contributing](#contributing)
+[What's new](#whats-new-in-005) · [Why Swarm](#why-swarm) · [Screenshots](#screenshots) · [Features](#what-you-get) · [Install](#install) · [Costs](#what-it-costs) · [Documentation](#documentation) · [What is tested](#what-is-tested-and-what-is-not) · [Contributing](#contributing)
+
+## What's new in 0.0.5
+
+- **Fewer lost events and double sends.** Bounces, clicks and unsubscribes that arrive while a send is still going out now count, and several ways an email could go out twice are gone.
+- **Safer accounts.** Approving an app or changing a payment account asks for your passkey or authenticator code, and the other owners and admins are told.
+- **Faster.** The dashboard's first download is about 60% smaller, and Resend and Postmark take up to 50 emails per request.
+- **Cheaper to run.** Sends, segments, page views and scheduled jobs do less work in your Cloudflare database.
+- **Safer writing.** Every editor opens the newest copy, and leaving with unsaved changes asks first.
+
+Already running Swarm? Run `pnpm swarm update`. The [changelog](CHANGELOG.md#005-pre-release) has everything that changed and what to know before you update.
 
 ## Why Swarm
 
@@ -154,8 +164,8 @@ Start at [docs/README.md](docs/README.md) for the full list. The most used pages
 
 Swarm is honest about this so you can decide where to be careful.
 
-- **Tested automatically on every change:** the whole product against local Cloudflare runtimes (unit and integration tests for every worker, and browser tests of the dashboard and reader pages), with the email service, Stripe and Cloudflare's API replaced by stand-ins.
-- **Not yet run against real accounts:** the browser setup page; Mailgun, Postmark and your own mail server; Amazon SES setup on the browser page; changing email service; PayPal; Stripe with a publication's own key; single sign-on (off at install). Each is marked as a preview where you choose it. Of the security changes of November 2026, the `swarm-vault` worker, the calls to it and per-link keys run on real Cloudflare; rotating the per-link keys and updating an older install to them have run only on local runtimes.
+- **Covered by automated tests:** the whole product against local Cloudflare runtimes (unit and integration tests for every worker, and browser tests of the dashboard and reader pages), with the email service, Stripe and Cloudflare's API replaced by stand-ins.
+- **Not yet run against real accounts:** the browser setup page; Mailgun, Postmark and your own mail server; Amazon SES setup on the browser page; changing email service; PayPal, including the refund Swarm makes by itself; sending in batches through Resend and Postmark; Stripe with a publication's own key; single sign-on (off at install). Each is marked as a preview where you choose it. Of the security changes of November 2026, the `swarm-vault` worker, the calls to it and per-link keys run on real Cloudflare; rotating the per-link keys and updating an older install to them have run only on local runtimes.
 - **Not yet proven at volume:** large sends and a 50,000-subscriber import have load scripts ([docs/load-testing.md](docs/load-testing.md)) but no production record, and nobody has yet measured how mailbox providers treat mail from a real install.
 
 If you install it, please [send an install report](https://github.com/jntegz/newsletter-swarm/issues/new?template=install_report.yml) with what worked and what didn't. That is the fastest way for these lists to shrink.

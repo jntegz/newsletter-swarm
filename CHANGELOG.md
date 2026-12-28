@@ -1,6 +1,75 @@
 # Changelog
 
-Swarm is in pre-release. Version 0.0.1 is the first public version: it is for testing, and things may change between versions. This file records changes that matter to people installing Swarm.
+Swarm is in pre-release: it is for testing, and things may change between versions. Version 0.0.1 was the first public one. This file records changes that matter to people installing Swarm.
+
+## 0.0.5 (pre-release)
+
+28 December 2026. This version fixes lost events and double sends, asks for a second factor in more places, and does far less database work. There were no versions 0.0.2 to 0.0.4.
+
+### Updating from 0.0.1
+
+- Run `pnpm swarm update`. It applies migrations `0161_efficiency.sql` and `0162_mail_answers.sql` before it deploys the workers. If you deploy by hand, keep that order.
+- Approving an app, and connecting or disconnecting Stripe or PayPal, now asks for your passkey or authenticator code if you haven't used it in the last 10 minutes. Without a second factor you are asked to add one first.
+- If you export to your own storage, a few events can be exported a second time right after the update. Use each event's `seq` as its key and the repeats fall away.
+- Local clones: run `pnpm install` and `pnpm db:migrate:local`.
+
+Not yet tried with real accounts: batch sending through Resend and Postmark, and the automatic PayPal refund described below. Send a post to a few of your own addresses first.
+
+### Security
+
+- Approving an app, registering one, changing its redirect addresses or scopes, replacing its secret, and connecting or disconnecting a payment account need a fresh second factor of your own. The other owners and admins are emailed when an app is allowed or a payment account changes.
+- One computer can no longer use up a signup form's limit for everyone. A refused visitor stops counting toward the form, and an IPv6 /64 network counts as one visitor.
+- The public data-request page has a check for people and an hourly limit per publication, so it can't be used to mail strangers from your domain.
+- A held call from an AI agent can't be approved once the key behind it is suspended.
+- Cloudflare's own request logs, which keep full addresses for up to 7 days, are off for the workers whose links are signed: track, capture, site and events.
+- Made-up traffic sources and UTM tags can no longer fill the visits table. Past a daily number they are counted as "other".
+- Updated Hono, Vite, ws, cross-spawn and semver to versions without known security problems.
+
+### Fixed
+
+**Sending**
+
+- Bounces, complaints, clicks and unsubscribes that arrived while a batch was still going out were lost. They are now kept or asked for again.
+- Several ways the same people could be emailed twice: an email service that hangs, a request to Resend that is still running, a database write that fails after the email went out, and a batch that outlasts its claim.
+- Soft bounces are counted per email, whatever order the reports arrive in. A repeated or late report no longer clears a count or lets go of a hold, and a bounce that follows an accepted email counts.
+- "Resend to people who didn't open" can't end up addressed to everyone, and two clicks no longer make two drafts.
+- After an email service stopped a send, the next try could be put back as an ordinary batch and do nothing for hours. It stays a try.
+
+**Subscribers**
+
+- A signup is kept when its confirmation email fails or the first write is interrupted, and the confirmation is sent again. A slow confirmation is not sent twice.
+- Segments, and the automations on them, are updated after poll answers, gifts and purchases on the website, pauses that end and bounces in another publication.
+- Exports to your own storage no longer skip events. What new subscribers did before they confirmed is included, and changing who an export covers loses nothing.
+
+**Payments**
+
+- Everybody on a retired price is moved after a scheduled price change, also when Stripe failed for some the first time.
+- Calls to Stripe stop after 30 seconds. A refund without an answer says so, and trying again can't refund twice.
+- A PayPal buyer whose address was erased gets their payment back instead of paying for nothing. A subscription PayPal suspends a second time now ends access.
+- Pledge notices go out once, link previews no longer use up a gifted article's reads, and checkout forms work on product and sponsor pages that have custom code.
+
+**Accounts and dashboard**
+
+- A brief database problem no longer costs you a sign-in link, your recovery codes, an app's connection or a gift you were claiming.
+- Two owners removing each other can no longer leave a workspace without one.
+- Every editor opens the newest copy, so it can't put old text back over newer text. Leaving a page with unsaved changes asks first, and the form builder saves without looping when a save fails.
+- Tabs left open during an update reload once when they need a page that changed.
+- One failing notice, Split Test or scheduled job no longer holds up the ones behind it.
+
+### Faster, and cheaper on Cloudflare
+
+- **Sending:** up to 50 emails per request through Resend and Postmark, one by one if a request is refused, and fewer database writes per email. Resend's presets now use its limit of 10 requests a second.
+- **Segments:** a refresh reads the list once instead of four times and writes only who joined or left. A run of changes is counted once, within about 5 minutes; segments used by a live automation still take about half a minute.
+- **Website:** fewer database trips per page view, and posts and custom pages stay in the edge cache for an hour. What you change still shows straight away.
+- **Dashboard:** pages load when you first open them, so the first download is about 60% smaller. Home stops asking about sends that have finished.
+- **API:** a Direct Send costs the same however many went before it that day. The api worker may run near your database (Smart Placement).
+- **Feature switches:** kept in each worker's memory for up to 30 seconds instead of in KV.
+- Tests now set a limit on the database work of a batch, an open, a click, a page view and every scheduled job, so a costly change fails.
+
+### For contributors
+
+- The test suites, `pnpm migrations:lock` and the theme generator work in a Windows checkout with Windows line endings.
+- Tests have a time limit that suits a busy computer, and the browser tests pass without second tries.
 
 ## 0.0.1 (pre-release)
 

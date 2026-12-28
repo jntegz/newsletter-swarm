@@ -2,7 +2,7 @@
 
 How a signed release is built, signed, published and, if it has to be, withdrawn. It is for the maintainer who holds the release signing key. Operators who install from a release need only the [setup guide](setup-guide.md) and the values in [SECURITY.md](../SECURITY.md#release-signing).
 
-No release has been tagged yet. The first one also settles the owner decisions listed at the end.
+No signed release has been made yet. The first one also settles the owner decisions listed at the end. Versions before it are [source-only pre-releases](#source-only-pre-releases).
 
 ## What a release is
 
@@ -70,6 +70,15 @@ The setup page shows the version, the manifest sha256 and the signing key id bef
 - its authority is small and checked: no permissions by default, the install and the SBOM run with a read-only token and no cache, and the one job that can write runs no repository, dependency or package-manager code and never replaces an asset.
 
 It only runs if GitHub Actions is enabled for the repository. Changing any of the points above reopens the decision; the test fails on a cache in the `sbom` job, `--clobber`, an action or package-manager command in `attach`, or a second job that can write.
+
+## Source-only pre-releases
+
+Until the first signed release, a version is a tag and a GitHub pre-release of the source, without a bundle. People install and update it with `pnpm swarm`; the setup page can't open it.
+
+1. Set the version in `package.json`, the README and SECURITY.md, and add its section to `CHANGELOG.md`.
+2. Run every check in `.github/workflows/ci.yml` on a fresh clone of the commit. If GitHub Actions is off, this is the only time they run.
+3. Tag the commit `v<version>`, push it, and publish a GitHub release marked as a pre-release, with the changelog section as its notes.
+4. If GitHub Actions is off, attach the SBOM the release workflow would have made: `pnpm sbom -- --out dist/sbom/swarm-v<version>.cdx.json --version v<version>`, from the same clone.
 
 ## Toolchain
 

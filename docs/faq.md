@@ -23,7 +23,7 @@ The installer's own messages, each with what to do, are listed in [Self-hosting:
 
 ### Should I use the terminal or the browser setup page?
 
-Use the terminal (`pnpm swarm`). The browser setup page installs only a signed release, and Swarm has not had one yet, so it has nothing to install until the first release is published.
+Use the terminal (`pnpm swarm`). The browser setup page installs only a signed release, and Swarm has not had one yet: the versions on GitHub so far are source code, for the terminal. It has nothing to install until the first signed release is published.
 
 ### The installer stopped halfway
 
