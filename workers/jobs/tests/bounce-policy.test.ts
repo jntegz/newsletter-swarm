@@ -305,6 +305,77 @@ describe('soft bounces', () => {
     expect(await state()).toEqual({ streak: 1, holds: 0 });
   });
 
+  /** The count of soft bounces in a row, and what the address is held for, if anything. */
+  const counters = async (r: Awaited<ReturnType<typeof reader>>, now: number) => ({
+    streak: (await memberBounces(env.DB, r.workspaceId, r.to, now)).softStreak,
+    held: (await listBounceHolds(env.DB, r.workspaceId, r.channelId)).map((hold) => hold.rule),
+  });
+  const softBounces = async (r: Awaited<ReturnType<typeof reader>>, ...sentAt: number[]) => {
+    for (const at of sentAt) {
+      await applySesEvent(env.DB, bounce(await r.send(at), 'Transient', FULL), at + 1);
+    }
+  };
+
+  it('regression: start again when an email refused at first is delivered after all', async () => {
+    const r = await reader();
+    await givePaidPlan(r.memberId, r.channelId);
+    const now = Date.now() - 10 * DAY;
+    await softBounces(r, now, now + DAY, now + 2 * DAY);
+    expect(await counters(r, now)).toEqual({ streak: 3, held: ['soft_streak'] });
+    // The server refuses the sender for a while (Mailgun reports each try), then takes the email.
+    const refused = await r.send(now + 3 * DAY);
+    await applySesEvent(env.DB, bounce(refused, 'Transient', BLOCK), now + 3 * DAY + 1);
+    expect(await one('SELECT status FROM deliveries WHERE id = ?1', refused)).toEqual({
+      status: 'bounced',
+    });
+    expect(await counters(r, now)).toEqual({ streak: 3, held: ['soft_streak'] });
+    await applySesEvent(env.DB, delivered(refused), now + 3 * DAY + 2);
+    expect(await counters(r, now)).toEqual({ streak: 0, held: [] });
+  });
+
+  it('regression: a late report about an email between two bounces leaves those after it', async () => {
+    const r = await reader();
+    await givePaidPlan(r.memberId, r.channelId);
+    const now = Date.now() - 20 * DAY;
+    const first = await r.send(now + DAY + 1000);
+    const second = await r.send(now + 3 * DAY + 1000);
+    await softBounces(r, now, now + DAY, now + 2 * DAY, now + 3 * DAY, now + 4 * DAY);
+    expect(await counters(r, now)).toEqual({ streak: 5, held: ['soft_streak'] });
+    // Three bounces came after this one, which is still what the rule stops at.
+    await applySesEvent(env.DB, delivered(first), now + 5 * DAY);
+    expect(await counters(r, now)).toEqual({ streak: 3, held: ['soft_streak'] });
+    // Only one came after this one, however often it is reported.
+    await applySesEvent(env.DB, delivered(second), now + 5 * DAY);
+    await applySesEvent(env.DB, delivered(second), now + 6 * DAY);
+    await applySesEvent(env.DB, delivered(first), now + 6 * DAY);
+    expect(await counters(r, now)).toEqual({ streak: 1, held: [] });
+    await softBounces(r, now + 7 * DAY);
+    expect(await counters(r, now)).toEqual({ streak: 2, held: [] });
+  });
+
+  it('regression: start again with a Direct Send whose report beats the provider’s answer', async () => {
+    const r = await reader();
+    await givePaidPlan(r.memberId, r.channelId);
+    const now = Date.now() - 10 * DAY;
+    await softBounces(r, now, now + DAY, now + 2 * DAY);
+    const direct = newId('directSend');
+    await env.DB.prepare(
+      `INSERT INTO direct_sends (id, workspace_id, channel_id, member_id, kind, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, 'transactional', 'queued', ?5, ?5)`,
+    )
+      .bind(direct, r.workspaceId, r.channelId, r.memberId, now + 3 * DAY)
+      .run();
+    await applySesEvent(
+      env.DB,
+      { eventType: 'Delivery', mail: { tags: { direct_send: [direct] } } },
+      now + 3 * DAY + 1,
+    );
+    expect(await counters(r, now)).toEqual({ streak: 0, held: [] });
+    expect(await one('SELECT status FROM direct_sends WHERE id = ?1', direct)).toEqual({
+      status: 'delivered',
+    });
+  });
+
   it('"N within D days" stops even with deliveries in between, and "never" never stops', async () => {
     const windowed = await reader();
     await saveBouncePolicy(

@@ -531,9 +531,12 @@ export async function applySesEvent(
       // A delivered email starts the "in a row" count of soft bounces again.
       deliveredStatement(
         db,
-        { table: 'deliveries', id: delivery.id, sentAt: delivery.sent_at },
-        delivery.workspace_id,
-        delivery.email,
+        {
+          workspaceId: delivery.workspace_id,
+          email: delivery.email,
+          id: delivery.id,
+          sentAt: delivery.sent_at,
+        },
         now,
       ),
       db
@@ -675,7 +678,7 @@ async function rampCheck(
  * as for a Broadcast; Direct Sends have no Reputation Ramp.
  */
 async function directSendFor(db: D1Database, event: SesEvent): Promise<DirectSendContext | null> {
-  const select = `SELECT s.id, s.workspace_id, s.member_id, s.provider_message_id, s.sent_at, m.email FROM direct_sends s
+  const select = `SELECT s.id, s.workspace_id, s.member_id, s.provider_message_id, coalesce(s.sent_at, s.created_at) AS sent_at, m.email FROM direct_sends s
        LEFT JOIN members m ON m.id = s.member_id`;
   const tagged = event.mail?.tags?.direct_send?.[0];
   const messageId = event.mail?.messageId;
@@ -699,10 +702,11 @@ async function applyDirectSendEvent(
   const send = await directSendFor(db, event);
   if (!send) return { handled: false };
   if (options.corroborate && !agrees(event, send)) return { handled: false, kind: 'ignored' };
+  // An event can be here before the api has saved the provider's answer: the send is 'queued' then.
   const statusStatement = (to: string, from: string) =>
     db
       .prepare(
-        `UPDATE direct_sends SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status IN (${from})`,
+        `UPDATE direct_sends SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('queued', ${from})`,
       )
       .bind(to, now, send.id);
   const status = (to: string, from: string) => statusStatement(to, from).run();
@@ -712,9 +716,12 @@ async function applyDirectSendEvent(
         ? [
             deliveredStatement(
               db,
-              { table: 'direct_sends', id: send.id, sentAt: send.sent_at },
-              send.workspace_id,
-              send.email,
+              {
+                workspaceId: send.workspace_id,
+                email: send.email,
+                id: send.id,
+                sentAt: send.sent_at,
+              },
               now,
             ),
           ]
@@ -726,7 +733,8 @@ async function applyDirectSendEvent(
   if (type === 'Reject') {
     await run(
       db,
-      `UPDATE direct_sends SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'sent'`,
+      `UPDATE direct_sends SET status = 'failed', error = ?1, updated_at = ?2
+        WHERE id = ?3 AND status IN ('queued', 'sent')`,
       rejectError(event),
       now,
       send.id,
@@ -797,7 +805,8 @@ interface DirectSendContext {
   workspace_id: string;
   member_id: string | null;
   provider_message_id: string | null;
-  sent_at: number | null;
+  /** When it was recorded, until the provider's answer is saved. */
+  sent_at: number;
   email: string | null;
 }
 

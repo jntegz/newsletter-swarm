@@ -478,9 +478,12 @@ sends.openapi(
         }
       }
       const done = Date.now();
+      // The provider's webhook can be faster than its answer: what it said is newer, and stays.
       await run(
         db,
-        `UPDATE direct_sends SET status = ?1, provider_message_id = ?2, error = ?3, sent_at = ?4, updated_at = ?4
+        `UPDATE direct_sends SET provider_message_id = ?2, sent_at = ?4, updated_at = ?4,
+                status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                error = CASE WHEN status = 'queued' THEN ?3 ELSE error END
           WHERE id = ?5`,
         outcome.status,
         outcome.status === 'sent' ? outcome.providerId : null,

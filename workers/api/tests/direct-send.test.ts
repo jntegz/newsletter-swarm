@@ -3,8 +3,9 @@
 // events and unsubscribes for direct sends, and the v1 stats route. Credentials are OAuth tokens.
 import { env } from 'cloudflare:test';
 import type { DirectSend, DirectSendStats, Template } from '@swarm/domain';
-import { applySesEvent, unsubscribeDelivery } from '@swarm/engine';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { applySesEvent, unsubscribeDelivery, type SesEvent } from '@swarm/engine';
+import { DevMailbox } from '@swarm/mail';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { addMember } from './audience-helpers';
 import { call, createChannel, json, seatAs, signIn, type Session } from './helpers';
 import { data, errorCode } from './money-helpers';
@@ -339,6 +340,51 @@ describe('Direct Send', () => {
     expect((await v2('GET', `/v2/channels/${otherChannel}/sends/${sent.id}`, token)).status).toBe(
       404,
     );
+  });
+
+  it('regression: keeps what an event said while the send was still waiting for its answer', async () => {
+    const original = DevMailbox.prototype.send;
+    const sending = async (event: Omit<SesEvent, 'mail'>, failure?: Error) => {
+      const m = await member();
+      const spy = vi.spyOn(DevMailbox.prototype, 'send').mockImplementation(async function (
+        this: DevMailbox,
+        mail,
+      ) {
+        const answer = await original.call(this, mail);
+        await applySesEvent(env.DB, {
+          ...event,
+          mail: { tags: { direct_send: [mail.tags!.direct_send!] } },
+        });
+        if (failure) throw failure;
+        return answer;
+      });
+      try {
+        const body = { kind: 'transactional', to: { memberId: m.id }, templateId };
+        const sent = await data<DirectSend>(await send(body), 201);
+        const row = await env.DB.prepare(
+          'SELECT provider_message_id, sent_at FROM direct_sends WHERE id = ?1',
+        )
+          .bind(sent.id)
+          .first<{ provider_message_id: string | null; sent_at: number | null }>();
+        return { ...sent, ...row! };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    const delivered = await sending({ eventType: 'Delivery' });
+    expect(delivered).toMatchObject({ status: 'delivered', error: null });
+    expect(delivered.provider_message_id).toMatch(/^dev-/);
+    expect(delivered.sent_at).toBeGreaterThan(0);
+    const bounced = await sending({
+      eventType: 'Bounce',
+      bounce: { bounceType: 'Permanent', bouncedRecipients: [] },
+    });
+    expect(bounced).toMatchObject({ status: 'bounced' });
+    // The answer was lost, but the email had arrived.
+    expect(await sending({ eventType: 'Delivery' }, new Error('lost'))).toMatchObject({
+      status: 'delivered',
+      error: null,
+    });
   });
 
   it('a hard bounce marks the send and suppresses the address', async () => {

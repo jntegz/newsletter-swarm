@@ -509,31 +509,44 @@ const isPaid = async (db: D1Database, workspaceId: string, email: string, now: n
   !!(await first(db, `SELECT 1 AS paid WHERE ${PAID_SQL}`, workspaceId, email, now));
 
 /**
- * A delivered email starts the soft streak again, and lets go of a hold that only soft bounces
- * made: the mailbox works again. A repeated report does neither, so run this before the statement
- * that marks `send` delivered; nor does one about an email older than the last one counted.
+ * A delivered email ends the soft streak before it: only soft bounces of emails sent after it still
+ * count. That is 0 for the latest email, and changes nothing when the report is a repeat or about
+ * an older email, so it holds in whatever order reports arrive and whatever the email's status is.
+ * A hold only soft bounces made goes with a streak of 0, and one of the "in a row" rule also when
+ * the streak no longer reaches the workspace's number.
  */
 export function deliveredStatement(
   db: D1Database,
-  send: { table: 'deliveries' | 'direct_sends'; id: string; sentAt: number | null },
-  workspaceId: string,
-  email: string,
+  send: { workspaceId: string; email: string; id: string; sentAt: number },
   now: number,
 ): D1PreparedStatement {
+  const streak = 'min(soft_streak, n.later)';
+  const released = `(held_rule IN ('soft_streak', 'soft_window') AND n.later = 0
+          OR held_rule = 'soft_streak' AND ${streak} <
+             coalesce((SELECT p.soft_streak FROM bounce_policies p WHERE p.workspace_id = ?1), ?6))`;
+  const unlessReleased = (column: string) =>
+    `${column} = CASE WHEN ${released} THEN NULL ELSE ${column} END`;
   return db
     .prepare(
-      `UPDATE bounce_states SET soft_streak = 0, streak_sent_at = NULL, updated_at = ?3,
-            held_at = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_at END,
-            hold_notice = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE hold_notice END,
-            held_counted = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_counted END,
-            held_days = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_days END,
-            held_rule = CASE WHEN held_rule IN ('soft_streak', 'soft_window') THEN NULL ELSE held_rule END
-      WHERE workspace_id = ?1 AND email = ?2
-        AND (soft_streak > 0 OR held_rule IN ('soft_streak', 'soft_window'))
-        AND coalesce(streak_sent_at, 0) <= ?5
-        AND EXISTS (SELECT 1 FROM ${send.table} WHERE id = ?4 AND status = 'sent')`,
+      `UPDATE bounce_states SET soft_streak = ${streak}, updated_at = ?3,
+              streak_sent_at = CASE WHEN n.later = 0 THEN NULL ELSE streak_sent_at END,
+              ${['held_at', 'hold_notice', 'held_counted', 'held_days', 'held_rule'].map(unlessReleased).join(', ')}
+         FROM (SELECT count(*) AS later FROM bounce_events e
+                 LEFT JOIN deliveries d ON d.id = e.send_id
+                 LEFT JOIN direct_sends s ON s.id = e.send_id
+                WHERE e.workspace_id = ?1 AND e.email = ?2 AND e.kind = 'soft'
+                  AND e.created_at > ?5 AND e.send_id IS NOT ?4
+                  AND coalesce(d.sent_at, s.sent_at, s.created_at, e.created_at) > ?5) n
+        WHERE workspace_id = ?1 AND email = ?2 AND (soft_streak > n.later OR ${released})`,
     )
-    .bind(workspaceId, email.toLowerCase(), now, send.id, send.sentAt ?? now);
+    .bind(
+      send.workspaceId,
+      send.email.toLowerCase(),
+      now,
+      send.id,
+      send.sentAt,
+      DEFAULT_BOUNCE_POLICY.softStreak,
+    );
 }
 
 // ---- Preview and applying to past bounces --------------------------------------------------

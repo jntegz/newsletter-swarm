@@ -59,6 +59,6 @@ When a limit holds the send back, the request answers `429 rate_limited` with `R
 
 ## Status
 
-`queued` (recorded, being sent) → `sent` (the provider accepted it) → `delivered`, `bounced` or `complained` from SES events. `suppressed` and `failed` are final. The events worker's `applySesEvent` falls back to `direct_sends` when an event matches no Broadcast delivery (by the `direct_send` tag, then the provider message id). A hard bounce or complaint suppresses the address workspace-wide, exactly as for a Broadcast; Direct Sends have no Reputation Ramp.
+`queued` (recorded, being sent) → `sent` (the provider accepted it) → `delivered`, `bounced` or `complained` from SES events. `suppressed` and `failed` are final. An event can arrive before the provider's answer has been saved, while the send is still `queued`; the answer then adds the message id and leaves the event's status. The events worker's `applySesEvent` falls back to `direct_sends` when an event matches no Broadcast delivery (by the `direct_send` tag, then the provider message id). A hard bounce or complaint suppresses the address workspace-wide, exactly as for a Broadcast; Direct Sends have no Reputation Ramp.
 
 `direct_sends` keeps no address, subject or variables: the Member reference (set to null when the Member is deleted), the body's Template or Dispatch, and who sent it (`api_key_id` or `oauth_grant_id`).
